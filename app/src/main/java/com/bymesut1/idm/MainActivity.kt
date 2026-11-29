@@ -483,7 +483,7 @@ class MainActivity : Activity() {
             c.instanceFollowRedirects = false
             c.connectTimeout = 15000
             c.readTimeout = 30000
-            val skip = setOf("accept-encoding", "cookie", "host", "connection")
+            val skip = setOf("accept-encoding", "cookie", "host", "connection", "if-none-match", "if-modified-since", "if-range")
             val sent = HashSet<String>()
             for ((k, v) in rh) {
                 if (k.lowercase() in skip) continue
@@ -534,6 +534,9 @@ class MainActivity : Activity() {
             if (code in 300..399) {
                 val loc = c.getHeaderField("Location")
                 c.disconnect()
+                // Resim/script/oynatıcı gibi alt kaynaklarda yönlendirmeyi WebView kendisi takip etsin
+                // (aksi halde HTML döner ve oynatıcı/afiş bozulur)
+                if (!isDoc) return null
                 if (loc == null) return null
                 val abs = java.net.URL(java.net.URL(url), loc).toString()
                 val esc = abs.replace("\\", "\\\\").replace("\"", "\\\"")
@@ -543,7 +546,9 @@ class MainActivity : Activity() {
 
             val ctype = c.contentType ?: "text/html"
             val mime = ctype.substringBefore(';').trim().ifEmpty { "text/html" }
-            val enc = Regex("charset=([^;\\s]+)", RegexOption.IGNORE_CASE).find(ctype)?.groupValues?.get(1)?.trim('"') ?: "utf-8"
+            // Başlıkta charset yoksa zorla "utf-8" deme: WebView sayfanın <meta charset> değerinden kendisi belirlesin
+            // (eski Türkçe sayfalarda "�" bozuk harfler bundan çıkıyordu)
+            val enc: String? = Regex("charset=([^;\\s]+)", RegexOption.IGNORE_CASE).find(ctype)?.groupValues?.get(1)?.trim('"')
             val drop = setOf("content-encoding", "content-length", "transfer-encoding", "set-cookie", "connection", "keep-alive", "content-type", "content-security-policy-report-only")
             val out = HashMap<String, String>()
             c.headerFields?.forEach { (k, v) ->
@@ -1163,18 +1168,33 @@ class MainActivity : Activity() {
         if (id == t.ytLast) return
         t.ytLast = id
         Thread {
-            val r = try {
+            var r = try {
                 Yt.resolve(id)
             } catch (e: Exception) {
                 null
             }
+            if (r == null || r.entries.isEmpty()) {
+                // Bir kez daha dene (geçici ağ/sunucu hatası olabilir)
+                try {
+                    Thread.sleep(2500)
+                } catch (e: InterruptedException) {
+                }
+                r = try {
+                    Yt.resolve(id)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            val res = r
             runOnUiThread {
-                if (r == null || r.entries.isEmpty()) {
-                    toast("YouTube: indirme kaynağı alınamadı (YouTube yöntemi değişmiş olabilir)")
+                if (res == null || res.entries.isEmpty()) {
+                    // Aynı videoya tekrar bakınca yeniden denensin
+                    if (t.ytLast == id) t.ytLast = ""
+                    toast("YouTube: kaynak alınamadı. Sayfayı yenileyip tekrar dene (⋮ → Sayfada medya tara)")
                 } else {
-                    for (f in r.entries) t.found[f.url + (f.audioUrl ?: "")] = f
+                    for (f in res.entries) t.found[f.url + (f.audioUrl ?: "")] = f
                     refreshBtn()
-                    toast("YouTube: ${r.entries.size} seçenek bulundu")
+                    toast("YouTube: ${res.entries.size} seçenek bulundu")
                 }
             }
         }.start()
