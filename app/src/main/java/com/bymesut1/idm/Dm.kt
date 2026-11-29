@@ -66,6 +66,11 @@ class Item(val id: Int, val f: Found, val ua: String, val cookie: String) {
     @Volatile var speed = 0L
     @Volatile var parts: ByteArray? = null
     @Volatile var conns = 0
+    // Parçalı akış (HLS/DASH) da normal çok bağlantılı indirme gibi gösterilsin diye
+    @Volatile var segMode = false
+    @Volatile var segTotal = 0
+    val segDone = AtomicInteger(0)
+    @Volatile var segState: ByteArray? = null   // 0 = bekliyor, 1 = iniyor, 2 = bitti
 }
 
 class LimitEx(msg: String) : Exception(msg)
@@ -367,14 +372,15 @@ object Dm {
         if (audio == null && extraAudio != null) {
             audio = Hls.media(extraAudio, text(d, extraAudio)) { u -> bytesOf(d, u) }
         }
-        d.total = (plan.video.segs.size + (audio?.segs?.size ?: 0)).toLong()
-        d.done.set(0)
+        val vn = plan.video.segs.size
+        val an = audio?.segs?.size ?: 0
+        beginSegs(d, vn + an)
         val vf = j.tmp("v")
-        fetchSegs(d, plan.video, vf)
+        fetchSegs(d, plan.video, vf, 0)
         var af: File? = null
         if (audio != null) {
             af = j.tmp("a")
-            fetchSegs(d, audio, af)
+            fetchSegs(d, audio, af, vn)
         }
         alive(d)
         if (plan.video.fmp4) finishStreams(d, j, vf, af, "mp4", "m4a", false)
@@ -389,23 +395,31 @@ object Dm {
         var units = plan.video.media?.segs?.size ?: 1
         val at = plan.audio
         if (at != null) units += at.media?.segs?.size ?: 1
-        d.total = units.toLong()
-        d.done.set(0)
+        val vm = plan.video.media
+        val am = at?.media
+        val vn = vm?.segs?.size ?: 0
+        if (vm != null && (at == null || am != null)) {
+            // Tüm kanallar parçalıysa normal indirme görünümü (yüzde, MB, hız, bağlantı, parça çubuğu)
+            beginSegs(d, units)
+        } else {
+            d.total = units.toLong()
+            d.done.set(0)
+        }
         val vf = j.tmp("v")
-        dashTrack(d, plan.video, vf)
+        dashTrack(d, plan.video, vf, 0)
         var af: File? = null
         if (at != null) {
             af = j.tmp("a")
-            dashTrack(d, at, af)
+            dashTrack(d, at, af, vn)
         }
         alive(d)
         finishStreams(d, j, vf, af, "mp4", "m4a", false)
     }
 
-    private fun dashTrack(d: Item, t: DashTrack, f: File) {
+    private fun dashTrack(d: Item, t: DashTrack, f: File, off: Int) {
         val m = t.media
         if (m != null) {
-            fetchSegs(d, m, f)
+            fetchSegs(d, m, f, off)
         } else {
             val p = probe(d, t.single ?: throw Exception("DASH adresi yok"))
             download(d, p, f)
@@ -416,6 +430,7 @@ object Dm {
     // ---------------------------------------------------------------- Birleştir + kaydet
     private fun muxWith(d: Item, ins: List<File>, out: File): MuxOut {
         d.segments = false
+        d.segMode = false
         var tot = 0L
         for (f in ins) tot += f.length()
         d.total = tot
@@ -681,23 +696,41 @@ object Dm {
     }
 
     // ---------------------------------------------------------------- Parçalı akış (HLS/DASH)
-    private fun fetchSegs(d: Item, m: HlsMedia, f: File) {
+    // Parçalı indirmeyi normal çok bağlantılı indirme gibi göstermek için hazırlık.
+    private fun beginSegs(d: Item, totalSegs: Int) {
+        d.segments = false
+        d.segMode = true
+        d.segTotal = totalSegs
+        d.segDone.set(0)
+        d.segState = ByteArray(totalSegs)
+        d.done.set(0)
+        d.total = -1L
+    }
+
+    private fun fetchSegs(d: Item, m: HlsMedia, f: File, off: Int) {
         FileOutputStream(f).use { out ->
             val ini = m.initSeg
-            if (ini != null) out.write(segment(d, ini, false))
-            pump(d, m.segs, out, !m.fmp4)
+            if (ini != null) {
+                val ib = segment(d, ini, false)
+                out.write(ib)
+                if (d.segMode) d.done.addAndGet(ib.size.toLong())
+            }
+            pump(d, m.segs, out, !m.fmp4, off)
         }
     }
 
     // Parçalar paralel iner, sırayla dosyaya yazılır (birleştirme).
-    private fun pump(d: Item, segs: List<Seg>, out: OutputStream, ts: Boolean) {
+    private fun pump(d: Item, segs: List<Seg>, out: OutputStream, ts: Boolean, off: Int) {
         val n = segs.size
+        val st = d.segState
         val next = AtomicInteger(0)
         val written = AtomicInteger(0)
         val failure = AtomicReference<Exception?>(null)
         val lock = ReentrantLock()
         val cond = lock.newCondition()
-        val threads = (0 until minOf(connections.coerceAtLeast(1), n)).map {
+        val workers = minOf(connections.coerceAtLeast(1), n)
+        d.conns = workers
+        val threads = (0 until workers).map {
             Thread {
                 try {
                     while (d.cancelled.not() && failure.get() == null) {
@@ -712,6 +745,7 @@ object Dm {
                             lock.unlock()
                         }
                         if (d.cancelled || failure.get() != null) break
+                        if (d.segMode && st != null) st[off + i] = 1
                         val data = segment(d, segs[i], ts)
                         lock.lock()
                         try {
@@ -721,7 +755,15 @@ object Dm {
                             if (!d.cancelled && failure.get() == null) {
                                 out.write(data)
                                 written.incrementAndGet()
-                                d.done.incrementAndGet()
+                                if (d.segMode) {
+                                    d.done.addAndGet(data.size.toLong())
+                                    val sd = d.segDone.incrementAndGet()
+                                    if (st != null) st[off + i] = 2
+                                    // Toplam boyut bilinmediği için o ana kadarki ortalamadan tahmin edilir
+                                    d.total = d.done.get() * d.segTotal.toLong() / maxOf(1, sd)
+                                } else {
+                                    d.done.incrementAndGet()
+                                }
                             }
                             cond.signalAll()
                         } finally {
