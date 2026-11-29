@@ -1372,7 +1372,7 @@ class MainActivity : Activity() {
         "Kaydediliyor" -> "İndirilenler/IDM klasörüne kaydediliyor…"
         "Hata" -> "Hata: ${d.error}\nTekrar denemek için dokun"
         "İptal" -> "İptal edildi • Tekrar denemek için dokun"
-        "Bitti" -> "Bitti • İndirilenler/IDM" + (if (d.note.isNotEmpty()) "\n⚠ ${d.note}" else "")
+        "Bitti" -> "Bitti • İndirilenler/IDM" + (if (d.note.isNotEmpty()) "\n" + (if (d.note.startsWith("Ses")) "ℹ " else "⚠ ") + d.note else "")
         else -> d.state
     }
 
