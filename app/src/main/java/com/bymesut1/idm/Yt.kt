@@ -1,6 +1,10 @@
 package com.bymesut1.idm
 
 import org.json.JSONObject
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class YFmt(
     val itag: Int, val url: String, val mime: String, val codecs: String,
@@ -18,43 +22,111 @@ object Yt {
     const val VR_VERSION = "1.65.10"
     const val VR_UA = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
-    // Invidious adresleri (sırayla denenir). İstersen kendi adresini en başa yaz.
+    // Invidious adresleri (hepsi AYNI ANDA denenir, ilk cevap veren kullanılır). İstersen kendi adresini ekle.
     private val invidious = listOf(
         "https://yt.chocolatemoo53.com",
         "https://yewtu.be",
-        "https://inv.nadeko.net"
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://inv.tux.pizza",
+        "https://invidious.privacyredirect.com"
+    )
+
+    // Doğrudan YouTube istemci profilleri (biri reddedilirse diğeri denenir)
+    private class VrProfile(val version: String, val ua: String)
+
+    private val vrProfiles = listOf(
+        VrProfile(VR_VERSION, VR_UA),
+        VrProfile(
+            "1.60.19",
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        )
     )
 
     fun videoId(url: String): String? =
         Regex("(?:[?&]v=|youtu\\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})").find(url)?.groupValues?.get(1)
 
+    /**
+     * Hatasız veri alma: doğrudan YouTube istemcileri ve tüm Invidious adresleri AYNI ANDA denenir.
+     * Doğrudan (aracısız, hızlı) sonuç gelirse hemen o kullanılır; yoksa ilk gelen Invidious sonucu
+     * kısa bir bekleyişten sonra kullanılır. Hiçbiri olmazsa 3 tur daha denenir.
+     */
     fun resolve(id: String): YtResult? {
+        val ex = Executors.newCachedThreadPool()
         try {
-            val r = viaInnertube(id)
-            if (r != null && r.entries.isNotEmpty()) return r
-        } catch (e: Exception) {
-        }
-        try {
-            val r = viaInvidious(id)
-            if (r != null && r.entries.isNotEmpty()) return r
-        } catch (e: Exception) {
+            for (round in 0 until 3) {
+                val r = raceOnce(ex, id)
+                if (r != null) return r
+                try {
+                    Thread.sleep(1200)
+                } catch (e: InterruptedException) {
+                    return null
+                }
+            }
+        } finally {
+            ex.shutdownNow()
         }
         return null
+    }
+
+    private fun raceOnce(ex: java.util.concurrent.ExecutorService, id: String): YtResult? {
+        val tasks = ArrayList<Pair<Int, () -> YtResult?>>()
+        for (pr in vrProfiles) tasks.add(Pair<Int, () -> YtResult?>(0, { viaInnertube(id, pr) }))
+        for (inst in invidious) tasks.add(Pair<Int, () -> YtResult?>(1, { viaInvidiousOne(inst, id) }))
+        val cs = ExecutorCompletionService<Pair<Int, YtResult?>>(ex)
+        for (t in tasks) {
+            cs.submit(Callable {
+                val r = try {
+                    t.second()
+                } catch (e: Exception) {
+                    null
+                }
+                Pair(t.first, r)
+            })
+        }
+        var directPending = tasks.count { it.first == 0 }
+        var fallback: YtResult? = null
+        var fallbackAt = 0L
+        var done = 0
+        val t0 = System.currentTimeMillis()
+        while (done < tasks.size) {
+            val now = System.currentTimeMillis()
+            val waitMs = if (fallback != null) maxOf(0L, fallbackAt + 4000L - now) else 30000L - (now - t0)
+            if (waitMs <= 0L && fallback == null) break
+            val fut = cs.poll(waitMs, TimeUnit.MILLISECONDS) ?: break
+            done++
+            val pr = try {
+                fut.get()
+            } catch (e: Exception) {
+                continue
+            }
+            if (pr.first == 0) directPending--
+            val res = pr.second
+            if (res != null && res.entries.isNotEmpty()) {
+                if (pr.first == 0) return res
+                if (fallback == null) {
+                    fallback = res
+                    fallbackAt = System.currentTimeMillis()
+                }
+            }
+            if (fallback != null && directPending <= 0) return fallback
+        }
+        return fallback
     }
 
     private fun codecsOf(t: String): String =
         Regex("codecs=\"([^\"]*)\"").find(t)?.groupValues?.get(1) ?: ""
 
-    private fun viaInnertube(id: String): YtResult? {
+    private fun viaInnertube(id: String, pr: VrProfile): YtResult? {
         val client = JSONObject()
             .put("clientName", "ANDROID_VR")
-            .put("clientVersion", VR_VERSION)
+            .put("clientVersion", pr.version)
             .put("deviceMake", "Oculus")
             .put("deviceModel", "Quest 3")
             .put("osName", "Android")
             .put("osVersion", "12L")
             .put("androidSdkVersion", 32)
-            .put("userAgent", VR_UA)
+            .put("userAgent", pr.ua)
             .put("hl", "en")
             .put("timeZone", "UTC")
             .put("utcOffsetMinutes", 0)
@@ -70,12 +142,12 @@ object Yt {
         val hdr = mapOf(
             "Content-Type" to "application/json",
             "X-YouTube-Client-Name" to "28",
-            "X-YouTube-Client-Version" to VR_VERSION,
+            "X-YouTube-Client-Version" to pr.version,
             "Origin" to "https://www.youtube.com"
         )
         val k = Net.open(
-            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", VR_UA, "", "",
-            null, body.toString().toByteArray(), hdr, false
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", pr.ua, "", "",
+            null, body.toString().toByteArray(), hdr, false, 8000, 12000
         )
         var txt = ""
         try {
@@ -97,8 +169,8 @@ object Yt {
             }
         }
         if (list.isEmpty()) return null
-        val entries = ArrayList<Found>(build(title, list, VR_UA))
-        entries.addAll(captionsOf(j, title, VR_UA))
+        val entries = ArrayList<Found>(build(title, list, pr.ua))
+        entries.addAll(captionsOf(j, title, pr.ua))
         return YtResult(title, entries, "android_vr")
     }
 
@@ -140,44 +212,43 @@ object Yt {
         )
     }
 
-    private fun viaInvidious(id: String): YtResult? {
-        for (inst in invidious) {
-            try {
-                val c = java.net.URL("$inst/api/v1/videos/$id?local=true").openConnection() as java.net.HttpURLConnection
-                c.connectTimeout = 10000
-                c.readTimeout = 15000
-                if (c.responseCode != 200) continue
-                val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
-                val title = j.optString("title", "YouTube")
-                val list = ArrayList<YFmt>()
-                for (key in arrayOf("formatStreams", "adaptiveFormats")) {
-                    val arr = j.optJSONArray(key) ?: continue
-                    for (i in 0 until arr.length()) {
-                        val f = fmtOfInv(inst, arr.getJSONObject(i))
-                        if (f != null) list.add(f)
-                    }
+    private fun viaInvidiousOne(inst: String, id: String): YtResult? {
+        val c = java.net.URL("$inst/api/v1/videos/$id?local=true").openConnection() as java.net.HttpURLConnection
+        try {
+            c.connectTimeout = 8000
+            c.readTimeout = 12000
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+            if (c.responseCode != 200) return null
+            val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+            val title = j.optString("title", "YouTube")
+            val list = ArrayList<YFmt>()
+            for (key in arrayOf("formatStreams", "adaptiveFormats")) {
+                val arr = j.optJSONArray(key) ?: continue
+                for (i in 0 until arr.length()) {
+                    val f = fmtOfInv(inst, arr.getJSONObject(i))
+                    if (f != null) list.add(f)
                 }
-                if (list.isEmpty()) continue
-                val entries = ArrayList<Found>(build(title, list, null))
-                val caps = j.optJSONArray("captions")
-                if (caps != null) {
-                    for (i in 0 until caps.length()) {
-                        val o = caps.getJSONObject(i)
-                        var cu = o.optString("url")
-                        if (cu.isEmpty()) continue
-                        if (cu.startsWith("/")) cu = inst + cu
-                        val lb = o.optString("label", o.optString("language_code", "?"))
-                        entries.add(
-                            Found(cu, "${U.safe(title).take(70)} [${U.safe(lb)}].vtt", "", Found.FILE, null,
-                                "Altyazı ($lb) • VTT • YouTube", -1L, null, 1)
-                        )
-                    }
-                }
-                return YtResult(title, entries, "invidious")
-            } catch (e: Exception) {
             }
+            if (list.isEmpty()) return null
+            val entries = ArrayList<Found>(build(title, list, null))
+            val caps = j.optJSONArray("captions")
+            if (caps != null) {
+                for (i in 0 until caps.length()) {
+                    val o = caps.getJSONObject(i)
+                    var cu = o.optString("url")
+                    if (cu.isEmpty()) continue
+                    if (cu.startsWith("/")) cu = inst + cu
+                    val lb = o.optString("label", o.optString("language_code", "?"))
+                    entries.add(
+                        Found(cu, "${U.safe(title).take(70)} [${U.safe(lb)}].vtt", "", Found.FILE, null,
+                            "Altyazı ($lb) • VTT • YouTube", -1L, null, 1)
+                    )
+                }
+            }
+            return YtResult(title, entries, "invidious")
+        } finally {
+            c.disconnect()
         }
-        return null
     }
 
     private fun fmtOfInv(inst: String, o: JSONObject): YFmt? {
