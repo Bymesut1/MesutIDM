@@ -1357,7 +1357,7 @@ class MainActivity : Activity() {
             if (d.segments) "${d.done.get()} / ${d.total} parça"
             else {
                 val pct = if (d.total > 0) minOf(100L, d.done.get() * 100 / d.total).toInt() else 0
-                "%$pct  ${U.fmt(d.done.get())} / ${if (d.total > 0) U.fmt(d.total) else "?"}  ${U.fmt(d.speed)}/s" + (if (d.conns > 0) "  •  ${d.conns} bağlantı" else "")
+                "%$pct  ${U.fmt(d.done.get())} / ${if (d.total > 0) (if (d.segMode) "~" else "") + U.fmt(d.total) else "?"}  ${U.fmt(d.speed)}/s" + (if (d.conns > 0) "  •  ${d.conns} bağlantı" else "")
             }
         "Birleştiriliyor" -> {
             val pct = if (d.total > 0) minOf(100L, d.done.get() * 100 / d.total).toInt() else 0
@@ -1419,7 +1419,7 @@ class MainActivity : Activity() {
                     else -> 0
                 }
                 row.addView(pb)
-                val pparts = d.parts
+                val pparts = d.parts ?: d.segState?.let { bucketize(it, 64) }
                 if (pparts != null && !d.segments) {
                     val bar = PartsBar(this@MainActivity)
                     bar.parts = pparts
