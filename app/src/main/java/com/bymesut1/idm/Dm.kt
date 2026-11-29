@@ -5,24 +5,25 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
+import android.util.Base64
 import android.provider.MediaStore
 import java.io.File
 import java.io.FileOutputStream
-import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URLDecoder
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Bulunan / indirilecek öğe. PAIR = ayrı video + ayrı ses (indirip birleştirilir). */
 class Found(
@@ -70,7 +71,28 @@ class Item(val id: Int, val f: Found, val ua: String, val cookie: String) {
     @Volatile var segMode = false
     @Volatile var segTotal = 0
     val segDone = AtomicInteger(0)
-    @Volatile var segState: ByteArray? = null   // 0 = bekliyor, 1 = iniyor, 2 = bitti
+    @Volatile var secBounds: IntArray? = null   // 8 bölümün parça sınırları (şerit için)
+    @Volatile var paused = false
+    @Volatile var running = false     // indirme iş parçacığı çalışıyor mu (diskten geri yüklenenlerde false)
+    @Volatile var resumed = false     // uygulama kapandıktan sonra diskten geri yüklendi
+    val saves = ConcurrentHashMap<String, TrackSave>()   // kanal (v / a / f) başına kalıcı ilerleme
+}
+
+/** Bir dosyanın (veya HLS kanalının) diske kaydedilen ilerlemesi: kapanıp açılınca kaldığı yerden devam için. */
+class TrackSave {
+    @Volatile var kind = ""            // multi | single | segs
+    @Volatile var size = 0L
+    @Volatile var chunk = 0L
+    @Volatile var parts: ByteArray? = null
+    @Volatile var bounds: IntArray? = null
+    @Volatile var next: IntArray? = null     // segs: her bölümün sıradaki parçası
+    @Volatile var len: LongArray? = null     // segs: her bölüm dosyasının geçerli bayt uzunluğu
+    @Volatile var initLen = 0L
+    @Volatile var pos = 0L                   // single: kaldığı bayt
+    @Volatile var catIdx = 0                 // segs: bölüm dosyalarını birleştirme ilerlemesi
+    @Volatile var catLen = 0L
+    @Volatile var complete = false
+    val lock = Any()
 }
 
 class LimitEx(msg: String) : Exception(msg)
@@ -89,7 +111,6 @@ object Dm {
     private val pool = Executors.newCachedThreadPool()
     private var nextId = 1
     @Volatile var connections = 8
-    private const val SEG_WINDOW = 16
     private val SUB_EXT = setOf("srt", "vtt", "ass", "ssa", "ttml", "dfxp", "sbv")
     private val BIN_EXT = setOf(
         "mp4", "m4v", "mkv", "webm", "mp3", "m4a", "flv", "avi", "mov", "wmv", "f4v", "3gp", "3g2",
@@ -98,27 +119,326 @@ object Dm {
         "ogg", "oga", "wav", "flac", "wma", "amr", "mka", "ac3", "aac", "opus"
     )
 
+    private var inited = false
+    private val persistLock = Any()
+    private var lastJson = ""
+
     fun setup(ctx: Context) {
         app = ctx.applicationContext
-        if (items.isEmpty()) {
-            try {
-                workDir().listFiles()?.forEach { if (it.name.startsWith("tmp_")) it.delete() }
-            } catch (e: Exception) {
+        if (!inited) {
+            inited = true
+            restore()
+            val t = Thread {
+                while (true) {
+                    try {
+                        Thread.sleep(1500)
+                        persistNow()
+                    } catch (e: Exception) {
+                    }
+                }
             }
+            t.isDaemon = true
+            t.start()
         }
     }
 
     private fun workDir(): File = app.getExternalFilesDir(null) ?: app.cacheDir
 
+    private fun stateFile(): File = File(workDir(), "downloads.json")
+
     fun active() = items.any {
         it.state == "Bekliyor" || it.state == "İndiriliyor" || it.state == "Birleştiriliyor" || it.state == "Kaydediliyor"
     }
 
+    // ---------------------------------------------------------------- Kalıcılık (uygulama/telefon kapansa da durur)
+    private fun persistAsync() {
+        pool.execute { persistNow() }
+    }
+
+    fun persistNow() {
+        synchronized(persistLock) {
+            try {
+                val arr = JSONArray()
+                for (d in items) {
+                    val st = d.state
+                    if (st != "Bekliyor" && st != "İndiriliyor" && st != "Duraklatıldı" && st != "Birleştiriliyor" && st != "Kaydediliyor") continue
+                    if (d.f.data != null || d.f.dataBytes != null) continue
+                    arr.put(toJson(d))
+                }
+                val fl = stateFile()
+                if (arr.length() == 0) {
+                    if (fl.exists()) fl.delete()
+                    lastJson = ""
+                    return
+                }
+                val txt = arr.toString()
+                if (txt == lastJson && fl.exists()) return
+                val tmp = File(fl.parentFile, "downloads.json.tmp")
+                tmp.writeText(txt, Charsets.UTF_8)
+                if (!tmp.renameTo(fl)) {
+                    fl.delete()
+                    tmp.renameTo(fl)
+                }
+                lastJson = txt
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun toJson(d: Item): JSONObject {
+        val o = JSONObject()
+        val f = d.f
+        o.put("id", d.id)
+        o.put("name", d.name)
+        o.put("ua", d.ua)
+        o.put("cookie", d.cookie)
+        o.put("done", d.done.get())
+        o.put("total", d.total)
+        o.put("segMode", d.segMode)
+        o.put("url", f.url)
+        o.put("fname", f.name)
+        o.put("referer", f.referer)
+        o.put("kind", f.kind)
+        val au = f.audioUrl
+        if (au != null) o.put("audioUrl", au)
+        o.put("label", f.label)
+        o.put("size", f.size)
+        val fu = f.ua
+        if (fu != null) o.put("fua", fu)
+        o.put("pri", f.pri)
+        o.put("mime", f.mime)
+        o.put("noCookies", f.noCookies)
+        val fc = f.cookie
+        if (fc != null) o.put("fcookie", fc)
+        val sv = JSONObject()
+        for ((tag, t) in d.saves) sv.put(tag, saveJson(t))
+        o.put("saves", sv)
+        return o
+    }
+
+    private fun saveJson(t: TrackSave): JSONObject {
+        val o = JSONObject()
+        o.put("kind", t.kind)
+        o.put("size", t.size)
+        o.put("chunk", t.chunk)
+        o.put("pos", t.pos)
+        o.put("complete", t.complete)
+        o.put("initLen", t.initLen)
+        o.put("catIdx", t.catIdx)
+        o.put("catLen", t.catLen)
+        val pt = t.parts
+        if (pt != null && t.kind == "multi") {
+            val c = pt.copyOf()
+            for (i in c.indices) if (c[i].toInt() == 1) c[i] = 0
+            o.put("parts", Base64.encodeToString(c, Base64.NO_WRAP))
+        }
+        val b = t.bounds
+        if (b != null) {
+            val a = JSONArray()
+            for (x in b) a.put(x)
+            o.put("bounds", a)
+        }
+        synchronized(t.lock) {
+            val nx = t.next
+            val ln = t.len
+            if (nx != null && ln != null) {
+                val a1 = JSONArray()
+                for (x in nx) a1.put(x)
+                o.put("next", a1)
+                val a2 = JSONArray()
+                for (x in ln) a2.put(x)
+                o.put("len", a2)
+            }
+            o.put("catIdx", t.catIdx)
+            o.put("catLen", t.catLen)
+        }
+        return o
+    }
+
+    private fun trackFrom(o: JSONObject): TrackSave {
+        val t = TrackSave()
+        t.kind = o.optString("kind", "")
+        t.size = o.optLong("size", 0L)
+        t.chunk = o.optLong("chunk", 0L)
+        t.pos = o.optLong("pos", 0L)
+        t.complete = o.optBoolean("complete", false)
+        t.initLen = o.optLong("initLen", 0L)
+        t.catIdx = o.optInt("catIdx", 0)
+        t.catLen = o.optLong("catLen", 0L)
+        if (o.has("parts")) t.parts = Base64.decode(o.getString("parts"), Base64.NO_WRAP)
+        val b = o.optJSONArray("bounds")
+        if (b != null) t.bounds = IntArray(b.length()) { b.getInt(it) }
+        val nx = o.optJSONArray("next")
+        val ln = o.optJSONArray("len")
+        if (nx != null && ln != null) {
+            t.next = IntArray(nx.length()) { nx.getInt(it) }
+            t.len = LongArray(ln.length()) { ln.getLong(it) }
+        }
+        return t
+    }
+
+    private fun fromJson(o: JSONObject): Item {
+        val f = Found(
+            o.getString("url"),
+            o.optString("fname", "video"),
+            o.optString("referer", ""),
+            o.optInt("kind", Found.FILE),
+            if (o.has("audioUrl")) o.getString("audioUrl") else null,
+            o.optString("label", ""),
+            o.optLong("size", -1L),
+            if (o.has("fua")) o.getString("fua") else null,
+            o.optInt("pri", 0)
+        )
+        f.mime = o.optString("mime", "")
+        f.noCookies = o.optBoolean("noCookies", false)
+        f.cookie = if (o.has("fcookie")) o.getString("fcookie") else null
+        val d = Item(o.getInt("id"), f, o.optString("ua", ""), o.optString("cookie", ""))
+        d.name = o.optString("name", f.name)
+        d.done.set(o.optLong("done", 0L))
+        d.total = o.optLong("total", -1L)
+        d.segMode = o.optBoolean("segMode", false)
+        d.state = "Duraklatıldı"
+        d.paused = true
+        d.resumed = true
+        val sv = o.optJSONObject("saves")
+        if (sv != null) {
+            val ks = sv.keys()
+            while (ks.hasNext()) {
+                val tag = ks.next()
+                d.saves[tag] = trackFrom(sv.getJSONObject(tag))
+            }
+        }
+        // Liste ekranında şerit görünsün diye son durumdan parça durumlarını kur
+        var show: TrackSave? = null
+        for ((_, t) in d.saves) {
+            if (show == null || (!t.complete && show.complete)) show = t
+        }
+        val sh = show
+        if (sh != null) {
+            val b = sh.bounds
+            if (sh.kind == "multi" && sh.parts != null && b != null) {
+                d.parts = sh.parts
+                d.secBounds = b
+            } else if (sh.kind == "segs" && b != null && sh.next != null && b.size > 1) {
+                val nx = sh.next!!
+                val n = b[b.size - 1]
+                val st = ByteArray(n)
+                for (k in 0 until b.size - 1) {
+                    val lim = if (sh.complete) b[k + 1] else if (k < nx.size) nx[k] else b[k]
+                    for (i in b[k] until minOf(lim, n)) st[i] = 2
+                }
+                d.parts = st
+                d.secBounds = b
+            }
+        }
+        return d
+    }
+
+    private fun restore() {
+        var maxId = 0
+        val keep = HashSet<Int>()
+        try {
+            val fl = stateFile()
+            if (fl.exists()) {
+                val arr = JSONArray(fl.readText(Charsets.UTF_8))
+                for (i in 0 until arr.length()) {
+                    try {
+                        val d = fromJson(arr.getJSONObject(i))
+                        items.add(d)
+                        keep.add(d.id)
+                        if (d.id > maxId) maxId = d.id
+                    } catch (e: Exception) {
+                    }
+                }
+            }
+        } catch (e: Exception) {
+        }
+        if (maxId >= nextId) nextId = maxId + 1
+        // Hiçbir kayıtlı indirmeye ait olmayan geçici dosyalar silinir
+        try {
+            workDir().listFiles()?.forEach {
+                if (it.name.startsWith("tmp_")) {
+                    val id = Regex("^tmp_(\\d+)_").find(it.name)?.groupValues?.get(1)?.toIntOrNull()
+                    if (id == null || id !in keep) it.delete()
+                }
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun deleteFiles(d: Item) {
+        try {
+            val pre = "tmp_${d.id}_"
+            workDir().listFiles()?.forEach { if (it.name.startsWith(pre)) it.delete() }
+        } catch (e: Exception) {
+        }
+    }
+
+    // ---- Durdur / devam et / yeniden başlat / iptal
+    fun pause(d: Item): Boolean {
+        if (d.state != "İndiriliyor" && d.state != "Bekliyor") return false
+        d.paused = true
+        d.state = "Duraklatıldı"
+        d.speed = 0
+        d.lastTime = 0
+        persistAsync()
+        return true
+    }
+
+    fun resume(ctx: Context, d: Item): Boolean {
+        if (d.state != "Duraklatıldı") return false
+        d.paused = false
+        d.state = "İndiriliyor"
+        d.lastTime = 0
+        ctx.startForegroundService(Intent(ctx, DownloadService::class.java))
+        if (!d.running) {
+            // Uygulama kapanıp açıldığı için iş parçacığı yok: kayıtlı ilerlemeden yeniden başlat
+            d.running = true
+            pool.execute { run(d) }
+        }
+        persistAsync()
+        return true
+    }
+
+    fun cancel(d: Item): Boolean {
+        val st = d.state
+        if (st != "Bekliyor" && st != "İndiriliyor" && st != "Duraklatıldı" && st != "Birleştiriliyor" && st != "Kaydediliyor") return false
+        d.cancelled = true
+        d.paused = false
+        if (!d.running) {
+            d.state = "İptal"
+            deleteFiles(d)
+        }
+        persistAsync()
+        return true
+    }
+
+    fun restart(ctx: Context, d: Item): Item {
+        d.cancelled = true
+        d.paused = false
+        if (!d.running) deleteFiles(d)
+        return retry(ctx, d)
+    }
+
+    // Listeden tamamen kaldır (yarım dosyaları da siler)
+    fun discard(d: Item) {
+        cancel(d)
+        items.remove(d)
+        persistAsync()
+    }
+
+    // Duraklatıldıysa devam edilene kadar (veya iptale kadar) bekler.
+    private fun gate(d: Item) {
+        while (d.paused && !d.cancelled) Thread.sleep(200)
+    }
+
     fun start(ctx: Context, f: Found, ua: String, cookie: String): Item {
         val d = Item(nextId++, f, f.ua ?: ua, cookie)
+        d.running = true
         items.add(d)
         ctx.startForegroundService(Intent(ctx, DownloadService::class.java))
         pool.execute { run(d) }
+        persistAsync()
         return d
     }
 
@@ -163,8 +483,10 @@ object Dm {
 
     private fun run(d: Item) {
         val j = Job(workDir(), d.id)
+        d.running = true
         try {
-            d.state = "İndiriliyor"
+            if (d.resumed) d.done.set(0)   // kanallar kendi kayıtlı ilerlemelerini yeniden ekler
+            d.state = if (d.paused) "Duraklatıldı" else "İndiriliyor"
             when (d.f.kind) {
                 Found.HLS -> doHls(d, j, d.f.url)
                 Found.DASH -> doDash(d, j)
@@ -183,6 +505,7 @@ object Dm {
             }
         } finally {
             j.cleanup()
+            d.running = false
         }
     }
 
@@ -227,6 +550,7 @@ object Dm {
     }
 
     private fun checkSpace(d: Item) {
+        if (d.resumed) return
         if (d.total > 0 && !d.segments) {
             val need = (d.total * 2.1).toLong()
             val free = workDir().usableSpace
@@ -266,7 +590,7 @@ object Dm {
         d.name = fixName(d.name, p)
         checkSpace(d)
         val t = j.tmp("f")
-        download(d, p, t)
+        download(d, p, t, "f")
         alive(d)
         if (t.length() == 0L) throw Exception("Sunucu boş dosya döndürdü (link süresi dolmuş / izin gerekli olabilir)")
         d.state = "Kaydediliyor"
@@ -353,10 +677,10 @@ object Dm {
         d.done.set(0)
         checkSpace(d)
         val vf = j.tmp("v")
-        download(d, pv, vf)
+        download(d, pv, vf, "v")
         alive(d)
         val af = j.tmp("a")
-        download(d, pa, af)
+        download(d, pa, af, "a")
         alive(d)
         val web = d.f.name.endsWith(".webm", true)
         finishStreams(d, j, vf, af, if (web) "webm" else "mp4", if (web) "webm" else "m4a", false)
@@ -376,11 +700,11 @@ object Dm {
         val an = audio?.segs?.size ?: 0
         beginSegs(d, vn + an)
         val vf = j.tmp("v")
-        fetchSegs(d, plan.video, vf, 0)
+        fetchSegs(d, plan.video, vf, j, "v")
         var af: File? = null
         if (audio != null) {
             af = j.tmp("a")
-            fetchSegs(d, audio, af, vn)
+            fetchSegs(d, audio, af, j, "a")
         }
         alive(d)
         if (plan.video.fmp4) finishStreams(d, j, vf, af, "mp4", "m4a", false)
@@ -397,7 +721,6 @@ object Dm {
         if (at != null) units += at.media?.segs?.size ?: 1
         val vm = plan.video.media
         val am = at?.media
-        val vn = vm?.segs?.size ?: 0
         if (vm != null && (at == null || am != null)) {
             // Tüm kanallar parçalıysa normal indirme görünümü (yüzde, MB, hız, bağlantı, parça çubuğu)
             beginSegs(d, units)
@@ -406,23 +729,23 @@ object Dm {
             d.done.set(0)
         }
         val vf = j.tmp("v")
-        dashTrack(d, plan.video, vf, 0)
+        dashTrack(d, plan.video, vf, j, "v")
         var af: File? = null
         if (at != null) {
             af = j.tmp("a")
-            dashTrack(d, at, af, vn)
+            dashTrack(d, at, af, j, "a")
         }
         alive(d)
         finishStreams(d, j, vf, af, "mp4", "m4a", false)
     }
 
-    private fun dashTrack(d: Item, t: DashTrack, f: File, off: Int) {
+    private fun dashTrack(d: Item, t: DashTrack, f: File, j: Job, tag: String) {
         val m = t.media
         if (m != null) {
-            fetchSegs(d, m, f, off)
+            fetchSegs(d, m, f, j, tag)
         } else {
             val p = probe(d, t.single ?: throw Exception("DASH adresi yok"))
-            download(d, p, f)
+            download(d, p, f, tag)
             d.done.incrementAndGet()
         }
     }
@@ -431,6 +754,7 @@ object Dm {
     private fun muxWith(d: Item, ins: List<File>, out: File): MuxOut {
         d.segments = false
         d.segMode = false
+        d.paused = false
         var tot = 0L
         for (f in ins) tot += f.length()
         d.total = tot
@@ -528,43 +852,88 @@ object Dm {
         throw last ?: Exception("Bağlantı kurulamadı")
     }
 
-    private fun download(d: Item, p: Probe, tmp: File) {
+    private fun download(d: Item, p: Probe, tmp: File, tag: String) {
+        val sv = d.saves.getOrPut(tag) { TrackSave() }
+        if (sv.complete && tmp.exists() && tmp.length() > 0L) {
+            d.done.addAndGet(tmp.length())
+            return
+        }
         val start = d.done.get()
         if (p.ranges && p.total > 2_000_000L) {
             try {
-                multi(d, p, tmp)
+                multi(d, p, tmp, sv)
+                sv.complete = true
                 return
             } catch (e: Exception) {
                 if (d.cancelled) throw e
                 d.done.set(start)
+                d.parts = null
+                d.secBounds = null
+                d.conns = 0
+                sv.kind = ""
+                sv.parts = null
+                sv.bounds = null
             }
         }
-        single(d, p, tmp)
+        single(d, p, tmp, sv)
+        sv.complete = true
     }
 
-    // Çok parçalı (IDM tarzı): dosya küçük parçalara bölünür, 8 bağlantı sırayla parça çeker.
-    private fun multi(d: Item, p: Probe, tmp: File) {
+    // Çok parçalı (IDM tarzı): dosya 8 bölüme ayrılır, her bağlantı kendi bölümünü indirir.
+    // Bağlantısı biten, en çok işi kalan bölümün sonundan parça çalar (hız hiç düşmez).
+    // İlerleme diske kaydedilir; uygulama kapanıp açılsa da biten parçalar yeniden indirilmez.
+    private fun multi(d: Item, p: Probe, tmp: File, sv: TrackSave) {
         val size = p.total
-        RandomAccessFile(tmp, "rw").use { it.setLength(size) }
-        val chunk = (size / 64).coerceIn(256L * 1024, 8L shl 20)
-        val n = ((size + chunk - 1) / chunk).toInt()
-        val st = ByteArray(n)
+        val ob = sv.bounds
+        val op = sv.parts
+        val reuse = sv.kind == "multi" && sv.size == size && op != null && ob != null &&
+                ob.size > 1 && ob[ob.size - 1] == op.size && tmp.exists() && tmp.length() == size
+        val chunk: Long
+        val st: ByteArray
+        val bounds: IntArray
+        if (reuse) {
+            chunk = sv.chunk
+            st = op!!
+            bounds = ob!!
+            for (i in st.indices) if (st[i].toInt() == 1) st[i] = 0
+        } else {
+            RandomAccessFile(tmp, "rw").use { it.setLength(size) }
+            chunk = (size / 64).coerceIn(256L * 1024, 8L shl 20)
+            val n0 = ((size + chunk - 1) / chunk).toInt()
+            st = ByteArray(n0)
+            val w0 = minOf(connections.coerceAtLeast(1), n0)
+            bounds = IntArray(w0 + 1) { (it.toLong() * n0 / w0).toInt() }
+            sv.kind = "multi"
+            sv.size = size
+            sv.chunk = chunk
+            sv.parts = st
+            sv.bounds = bounds
+        }
+        val n = st.size
+        val workers = bounds.size - 1
+        var have = 0L
+        for (i in 0 until n) {
+            if (st[i].toInt() == 2) have += minOf(chunk, size - i.toLong() * chunk)
+        }
+        if (have > 0) d.done.addAndGet(have)
+        d.secBounds = bounds
         d.parts = st
-        val queue = ConcurrentLinkedQueue<Int>()
-        for (i in 0 until n) queue.add(i)
+        val queues = Array(workers) { ConcurrentLinkedDeque<Int>() }
+        for (k in 0 until workers) for (i in bounds[k] until bounds[k + 1]) if (st[i].toInt() != 2) queues[k].add(i)
         val failure = AtomicReference<Exception?>(null)
-        val workers = minOf(connections.coerceAtLeast(1), n)
         d.conns = workers
         val alive = AtomicInteger(workers)
         val limits = AtomicInteger(0)
-        val threads = (0 until workers).map {
+        val threads = (0 until workers).map { k ->
             Thread {
                 var raf: RandomAccessFile? = null
                 try {
                     val r = RandomAccessFile(tmp, "rw")
                     raf = r
                     while (!d.cancelled && failure.get() == null) {
-                        val i = queue.poll() ?: break
+                        gate(d)
+                        if (d.cancelled) break
+                        val i = queues[k].pollFirst() ?: steal(queues, k) ?: break
                         st[i] = 1
                         val s = i.toLong() * chunk
                         val e = minOf(size - 1, s + chunk - 1)
@@ -572,7 +941,7 @@ object Dm {
                             fetchChunk(d, p, r, s, e)
                             if (!d.cancelled) st[i] = 2
                         } catch (ex: LimitEx) {
-                            queue.add(i)
+                            queues[k].addFirst(i)
                             st[i] = 0
                             if (limits.incrementAndGet() > 40) {
                                 failure.compareAndSet(null, ex)
@@ -600,6 +969,26 @@ object Dm {
         val f = failure.get()
         if (f != null) throw f
         if (d.cancelled) throw Exception("İptal")
+        if (st.any { it.toInt() != 2 }) throw Exception("Eksik parça kaldı")
+    }
+
+    // Boşta kalan bağlantı, en çok parçası kalan bölümün sonundan bir parça alır.
+    private fun steal(qs: Array<ConcurrentLinkedDeque<Int>>, me: Int): Int? {
+        while (true) {
+            var best = -1
+            var bs = 0
+            for (k in qs.indices) {
+                if (k == me) continue
+                val sz = qs[k].size
+                if (sz > bs) {
+                    bs = sz
+                    best = k
+                }
+            }
+            if (best < 0) return null
+            val v = qs[best].pollLast()
+            if (v != null) return v
+        }
     }
 
     private fun fetchChunk(d: Item, p: Probe, raf: RandomAccessFile, start: Long, end: Long) {
@@ -617,6 +1006,7 @@ object Dm {
                     raf.seek(pos)
                     val buf = ByteArray(131072)
                     while (!d.cancelled) {
+                        if (d.paused) gate(d)
                         val n = ins.read(buf)
                         if (n < 0) break
                         val remaining = end - pos + 1
@@ -646,13 +1036,17 @@ object Dm {
     }
 
     // Tek bağlantı: kopunca kaldığı yerden devam eder (sunucu destekliyorsa).
-    private fun single(d: Item, p: Probe, tmp: File) {
+    private fun single(d: Item, p: Probe, tmp: File, sv: TrackSave) {
         val base = d.done.get()
         var pos = 0L
+        if (p.ranges && sv.kind == "single" && sv.pos > 0 && tmp.exists() && tmp.length() >= sv.pos) pos = sv.pos
+        sv.kind = "single"
+        sv.pos = pos
+        d.done.addAndGet(pos)
         var tries = 0
         var finished = false
         RandomAccessFile(tmp, "rw").use { raf ->
-            raf.setLength(0)
+            raf.setLength(pos)
             while (!d.cancelled && !finished) {
                 try {
                     val range = if (pos > 0) "bytes=$pos-" else null
@@ -662,6 +1056,7 @@ object Dm {
                         val code = k.code
                         if (pos > 0 && code == 200) {
                             pos = 0L
+                            sv.pos = 0L
                             d.done.set(base)
                             raf.setLength(0)
                         } else if (code != 200 && code != 206) {
@@ -671,10 +1066,12 @@ object Dm {
                         raf.seek(pos)
                         val buf = ByteArray(131072)
                         while (!d.cancelled) {
+                            if (d.paused) gate(d)
                             val n = ins.read(buf)
                             if (n < 0) break
                             raf.write(buf, 0, n)
                             pos += n
+                            sv.pos = pos
                             d.done.addAndGet(n.toLong())
                         }
                         if (!d.cancelled) {
@@ -702,88 +1099,199 @@ object Dm {
         d.segMode = true
         d.segTotal = totalSegs
         d.segDone.set(0)
-        d.segState = ByteArray(totalSegs)
         d.done.set(0)
         d.total = -1L
     }
 
-    private fun fetchSegs(d: Item, m: HlsMedia, f: File, off: Int) {
-        FileOutputStream(f).use { out ->
-            val ini = m.initSeg
-            if (ini != null) {
-                val ib = segment(d, ini, false)
-                out.write(ib)
-                if (d.segMode) d.done.addAndGet(ib.size.toLong())
-            }
-            pump(d, m.segs, out, !m.fmp4, off)
-        }
-    }
-
-    // Parçalar paralel iner, sırayla dosyaya yazılır (birleştirme).
-    private fun pump(d: Item, segs: List<Seg>, out: OutputStream, ts: Boolean, off: Int) {
+    // Parçalar (segmentler) N bölüme ayrılır; her bağlantı kendi bölümünü sırayla indirip kendi dosyasına yazar.
+    // Sıra bekleme olmadığı için hız sınırlanmaz. Bitince bölüm dosyaları sırayla tek dosyada birleştirilir.
+    // Her bölümün ilerlemesi diske kaydedilir; kapanıp açılınca kaldığı parçadan devam eder.
+    private fun fetchSegs(d: Item, m: HlsMedia, f: File, j: Job, tag: String) {
+        val segs = m.segs
         val n = segs.size
-        val st = d.segState
-        val next = AtomicInteger(0)
-        val written = AtomicInteger(0)
+        val ts = !m.fmp4
+        val sv = d.saves.getOrPut(tag) { TrackSave() }
+
+        // Bu kanal daha önce tamamen indirilmişse atla
+        if (sv.complete && f.exists() && f.length() > 0L) {
+            if (d.segMode) {
+                d.done.addAndGet(f.length())
+                val sd = d.segDone.addAndGet(n)
+                d.total = d.done.get() * d.segTotal.toLong() / maxOf(1, sd)
+            } else {
+                d.done.addAndGet(n.toLong())
+            }
+            d.secBounds = sv.bounds
+            d.parts = ByteArray(n) { 2 }
+            return
+        }
+
+        var bounds = IntArray(0)
+        var next = IntArray(0)
+        var len = LongArray(0)
+        var files: Array<File> = emptyArray()
+        var resumedOk = false
+
+        // Önceki ilerleme var mı ve dosyalar tutarlı mı?
+        val sb = sv.bounds
+        val sn = sv.next
+        val sl = sv.len
+        if (sv.kind == "segs" && sb != null && sn != null && sl != null && sb.size > 1 &&
+            sb[sb.size - 1] == n && sn.size == sb.size - 1 && sl.size == sn.size
+        ) {
+            val parts0 = sb.size - 1
+            val cat = sv.catIdx
+            val fl = Array(parts0) { k -> if (k == 0) f else j.tmp("${f.name}_p$k") }
+            var ok = true
+            for (k in 0 until parts0) {
+                if (k in 1 until cat) continue
+                val need = if (k == 0 && cat > 0) sv.catLen else sl[k]
+                if (!fl[k].exists() || fl[k].length() < need) ok = false
+            }
+            if (ok) {
+                for (k in 0 until parts0) {
+                    if (k in 1 until cat) continue
+                    val need = if (k == 0 && cat > 0) sv.catLen else sl[k]
+                    RandomAccessFile(fl[k], "rw").use { it.setLength(need) }
+                }
+                bounds = sb
+                next = sn.copyOf()
+                len = sl.copyOf()
+                files = fl
+                resumedOk = true
+            }
+        }
+
+        if (!resumedOk) {
+            val parts0 = minOf(connections.coerceAtLeast(1), n)
+            bounds = IntArray(parts0 + 1) { (it.toLong() * n / parts0).toInt() }
+            files = Array(parts0) { k -> if (k == 0) f else j.tmp("${f.name}_p$k") }
+            for (k in 1 until parts0) {
+                try {
+                    files[k].delete()
+                } catch (e: Exception) {
+                }
+            }
+            var initLen = 0L
+            FileOutputStream(f).use { out ->
+                val ini = m.initSeg
+                if (ini != null) {
+                    val ib = segment(d, ini, false)
+                    out.write(ib)
+                    initLen = ib.size.toLong()
+                }
+            }
+            if (d.segMode) d.done.addAndGet(initLen)
+            next = IntArray(parts0) { bounds[it] }
+            len = LongArray(parts0) { if (it == 0) initLen else 0L }
+            synchronized(sv.lock) {
+                sv.kind = "segs"
+                sv.size = n.toLong()
+                sv.initLen = initLen
+                sv.catIdx = 0
+                sv.catLen = 0L
+            }
+        } else {
+            var bytes = 0L
+            for (x in len) bytes += x
+            var segDone0 = 0
+            for (k in 0 until bounds.size - 1) segDone0 += next[k] - bounds[k]
+            if (d.segMode) {
+                d.done.addAndGet(bytes)
+                val sd = d.segDone.addAndGet(segDone0)
+                if (sd > 0) d.total = d.done.get() * d.segTotal.toLong() / sd
+            } else {
+                d.done.addAndGet(segDone0.toLong())
+            }
+        }
+
+        val parts = bounds.size - 1
+        val bnd = bounds
+        val nxt = next
+        val ln = len
+        val fls = files
+        synchronized(sv.lock) {
+            sv.bounds = bnd
+            sv.next = nxt
+            sv.len = ln
+        }
+        val st = ByteArray(n)
+        for (k in 0 until parts) for (i in bnd[k] until nxt[k]) st[i] = 2
+        d.secBounds = bnd
+        d.parts = st
+        d.conns = parts
+        persistNow()
+
         val failure = AtomicReference<Exception?>(null)
-        val lock = ReentrantLock()
-        val cond = lock.newCondition()
-        val workers = minOf(connections.coerceAtLeast(1), n)
-        d.conns = workers
-        val threads = (0 until workers).map {
+        val threads = (0 until parts).map { k ->
             Thread {
                 try {
-                    while (d.cancelled.not() && failure.get() == null) {
-                        val i = next.getAndIncrement()
-                        if (i >= n) break
-                        lock.lock()
-                        try {
-                            while (i - written.get() >= SEG_WINDOW && !d.cancelled && failure.get() == null) {
-                                cond.await(300, TimeUnit.MILLISECONDS)
-                            }
-                        } finally {
-                            lock.unlock()
-                        }
-                        if (d.cancelled || failure.get() != null) break
-                        if (d.segMode && st != null) st[off + i] = 1
-                        val data = segment(d, segs[i], ts)
-                        lock.lock()
-                        try {
-                            while (written.get() != i && !d.cancelled && failure.get() == null) {
-                                cond.await(300, TimeUnit.MILLISECONDS)
-                            }
-                            if (!d.cancelled && failure.get() == null) {
+                    if (nxt[k] < bnd[k + 1]) {
+                        FileOutputStream(fls[k], true).use { out ->
+                            for (i in nxt[k] until bnd[k + 1]) {
+                                if (d.cancelled || failure.get() != null) break
+                                st[i] = 1
+                                val data = segment(d, segs[i], ts)
                                 out.write(data)
-                                written.incrementAndGet()
+                                st[i] = 2
+                                synchronized(sv.lock) {
+                                    nxt[k] = i + 1
+                                    ln[k] = ln[k] + data.size
+                                }
                                 if (d.segMode) {
                                     d.done.addAndGet(data.size.toLong())
                                     val sd = d.segDone.incrementAndGet()
-                                    if (st != null) st[off + i] = 2
-                                    // Toplam boyut bilinmediği için o ana kadarki ortalamadan tahmin edilir
+                                    // Toplam boyut baştan bilinmediği için o ana kadarki ortalamadan tahmin edilir
                                     d.total = d.done.get() * d.segTotal.toLong() / maxOf(1, sd)
                                 } else {
                                     d.done.incrementAndGet()
                                 }
                             }
-                            cond.signalAll()
-                        } finally {
-                            lock.unlock()
                         }
                     }
                 } catch (e: Exception) {
                     failure.compareAndSet(null, e)
-                    lock.lock()
-                    try {
-                        cond.signalAll()
-                    } finally {
-                        lock.unlock()
-                    }
                 }
             }.also { it.start() }
         }
         threads.forEach { it.join() }
-        val f = failure.get()
-        if (f != null) throw f
+        val fe = failure.get()
+        if (fe != null) throw fe
+        alive(d)
+
+        // Bölüm dosyalarını sırayla ilk dosyanın sonuna ekle (kapanırsa kaldığı bölümden sürer)
+        d.conns = 0
+        if (parts > 1) {
+            if (sv.catIdx == 0) {
+                synchronized(sv.lock) {
+                    sv.catLen = f.length()
+                    sv.catIdx = 1
+                }
+                persistNow()
+            }
+            val from = sv.catIdx
+            FileOutputStream(f, true).use { out ->
+                val buf = ByteArray(1 shl 20)
+                for (k in from until parts) {
+                    fls[k].inputStream().use { ins ->
+                        while (true) {
+                            alive(d)
+                            val r = ins.read(buf)
+                            if (r < 0) break
+                            out.write(buf, 0, r)
+                        }
+                    }
+                    synchronized(sv.lock) {
+                        sv.catLen = f.length()
+                        sv.catIdx = k + 1
+                    }
+                    persistNow()
+                    fls[k].delete()
+                }
+            }
+        }
+        sv.complete = true
+        persistNow()
     }
 
     private fun seqIv(seq: Long): ByteArray {
@@ -817,6 +1325,7 @@ object Dm {
     private fun segment(d: Item, s: Seg, ts: Boolean): ByteArray {
         var tries = 0
         while (true) {
+            gate(d)
             if (d.cancelled) throw Exception("İptal")
             try {
                 val k = dopen(d, s.url, s.range)
