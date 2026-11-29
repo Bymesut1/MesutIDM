@@ -32,14 +32,16 @@ object Net {
         range: String? = null,
         post: ByteArray? = null,
         headers: Map<String, String>? = null,
-        useCookies: Boolean = true
+        useCookies: Boolean = true,
+        connectMs: Int = 15000,
+        readMs: Int = 25000
     ): Conn {
         var cur = url
         var hops = 0
         while (true) {
             val c = URL(cur).openConnection() as HttpURLConnection
-            c.connectTimeout = 15000
-            c.readTimeout = 25000
+            c.connectTimeout = connectMs
+            c.readTimeout = readMs
             c.instanceFollowRedirects = false
             c.setRequestProperty("User-Agent", ua)
             c.setRequestProperty("Accept", "*/*")
