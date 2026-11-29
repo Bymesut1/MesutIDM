@@ -16,7 +16,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
@@ -93,6 +97,7 @@ class TrackSave {
     @Volatile var catLen = 0L
     @Volatile var complete = false
     val lock = Any()
+    val tally = AtomicLong(0)                // bu kanal için d.done'a eklenen bayt (yedeğe düşerken geri almak için)
 }
 
 class LimitEx(msg: String) : Exception(msg)
@@ -523,10 +528,10 @@ object Dm {
     }
 
     // Tüm isteklerin ortak çıkışı: çerez / referer / özel çerez kuralları burada uygulanır
-    private fun dopen(d: Item, url: String, range: String?): Conn {
+    private fun dopen(d: Item, url: String, range: String?, connectMs: Int = 15000, readMs: Int = 25000): Conn {
         val ex = d.f.cookie
-        return if (ex != null) Net.open(url, d.ua, d.f.referer, "", range, null, mapOf("Cookie" to ex), false)
-        else Net.open(url, d.ua, d.f.referer, d.cookie, range, null, null, !d.f.noCookies)
+        return if (ex != null) Net.open(url, d.ua, d.f.referer, "", range, null, mapOf("Cookie" to ex), false, connectMs, readMs)
+        else Net.open(url, d.ua, d.f.referer, d.cookie, range, null, null, !d.f.noCookies, connectMs, readMs)
     }
 
     private fun text(d: Item, u: String): String = retry(3) {
@@ -590,7 +595,7 @@ object Dm {
         d.name = fixName(d.name, p)
         checkSpace(d)
         val t = j.tmp("f")
-        download(d, p, t, "f")
+        download(d, p, t, "f", true)
         alive(d)
         if (t.length() == 0L) throw Exception("Sunucu boş dosya döndürdü (link süresi dolmuş / izin gerekli olabilir)")
         d.state = "Kaydediliyor"
@@ -667,8 +672,20 @@ object Dm {
     // ---------------------------------------------------------------- Ses + video (ayrı) -> birleştir
     private fun doPair(d: Item, j: Job) {
         val au = d.f.audioUrl ?: throw Exception("Ses adresi yok")
+        // Video ve ses adresleri aynı anda yoklanır (sırayla beklemek yok)
+        val paRef = AtomicReference<Probe?>(null)
+        val paErr = AtomicReference<Exception?>(null)
+        val pth = Thread {
+            try {
+                paRef.set(probe(d, au))
+            } catch (e: Exception) {
+                paErr.set(e)
+            }
+        }
+        pth.start()
         val pv = probe(d, d.f.url)
-        val pa = probe(d, au)
+        pth.join()
+        val pa = paRef.get() ?: throw (paErr.get() ?: Exception("Ses adresi yoklanamadı"))
         if (pv.ct.startsWith("text/html") || pa.ct.startsWith("text/html")) {
             throw Exception("Sunucu video yerine web sayfası döndürdü (link süresi dolmuş olabilir)")
         }
@@ -677,10 +694,28 @@ object Dm {
         d.done.set(0)
         checkSpace(d)
         val vf = j.tmp("v")
-        download(d, pv, vf, "v")
-        alive(d)
         val af = j.tmp("a")
-        download(d, pa, af, "a")
+        // Ses ve video AYNI ANDA iner: video bittikten sonra sesin başlamasını beklemek (takılma) kalmadı
+        val aErr = AtomicReference<Exception?>(null)
+        val ath = Thread {
+            try {
+                download(d, pa, af, "a", false)
+            } catch (e: Exception) {
+                aErr.set(e)
+            }
+        }
+        ath.start()
+        var verr: Exception? = null
+        try {
+            download(d, pv, vf, "v", true)
+        } catch (e: Exception) {
+            verr = e
+        }
+        ath.join()
+        val ve = verr
+        if (ve != null) throw ve
+        val ae = aErr.get()
+        if (ae != null) throw ae
         alive(d)
         val web = d.f.name.endsWith(".webm", true)
         finishStreams(d, j, vf, af, if (web) "webm" else "mp4", if (web) "webm" else "m4a", false)
@@ -745,7 +780,7 @@ object Dm {
             fetchSegs(d, m, f, j, tag)
         } else {
             val p = probe(d, t.single ?: throw Exception("DASH adresi yok"))
-            download(d, p, f, tag)
+            download(d, p, f, tag, true)
             d.done.incrementAndGet()
         }
     }
@@ -828,50 +863,81 @@ object Dm {
     }
 
     // ---------------------------------------------------------------- HTTP: probe
+    // Adres yoklama: yavaş bir sunucuda tek denemeyi 25 sn beklemek yerine, 2,5 sn arayla birkaç deneme
+    // aynı anda başlatılır; ilk cevap veren kazanır. Böylece indirme çok daha hızlı başlar.
     private fun probe(d: Item, url: String): Probe {
+        val results = LinkedBlockingQueue<Any>()
+        val ranges = arrayOf<String?>("bytes=0-0", "bytes=0-1", "bytes=0-0", null)
+        val n = ranges.size
+        var launched = 0
+        var failed = 0
         var last: Exception? = null
-        for (attempt in 0 until 2) {
-            try {
-                val rng = if (attempt == 0) "bytes=0-0" else null
-                val k = dopen(d, url, rng)
-                try {
-                    val code = k.code
-                    val ct = (k.c.contentType ?: "").lowercase()
-                    if (code == 206) {
-                        val tot = k.c.getHeaderField("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
-                        return Probe(tot, tot > 0, k.url, ct, disp(k.c))
+        val t0 = System.currentTimeMillis()
+        while (true) {
+            if (d.cancelled) throw Exception("İptal")
+            if (launched < n) {
+                val rng = ranges[launched]
+                launched++
+                pool.execute {
+                    try {
+                        results.put(probeOnce(d, url, rng))
+                    } catch (e: Exception) {
+                        results.put(e)
                     }
-                    if (code == 200) return Probe(k.c.contentLengthLong, false, k.url, ct, disp(k.c))
-                    last = Exception("HTTP $code")
-                } finally {
-                    k.c.disconnect()
                 }
-            } catch (e: Exception) {
-                last = e
-                if (d.cancelled) throw e
             }
+            val wait = if (launched < n) 2500L else 1000L
+            val deadline = System.currentTimeMillis() + wait
+            while (true) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                val r = results.poll(left, TimeUnit.MILLISECONDS) ?: break
+                if (r is Probe) return r
+                failed++
+                if (r is Exception) last = r
+                if (failed >= launched) break   // hepsi başarısız: sıradaki denemeyi hemen başlat
+            }
+            if (failed >= n) throw (last ?: Exception("Bağlantı kurulamadı"))
+            if (launched >= n && System.currentTimeMillis() - t0 > 45000L) throw java.net.SocketTimeoutException("probe")
         }
-        throw last ?: Exception("Bağlantı kurulamadı")
     }
 
-    private fun download(d: Item, p: Probe, tmp: File, tag: String) {
+    private fun probeOnce(d: Item, url: String, rng: String?): Probe {
+        val k = dopen(d, url, rng, 8000, 12000)
+        try {
+            val code = k.code
+            val ct = (k.c.contentType ?: "").lowercase()
+            if (code == 206) {
+                val tot = k.c.getHeaderField("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
+                return Probe(tot, tot > 0, k.url, ct, disp(k.c))
+            }
+            if (code == 200) return Probe(k.c.contentLengthLong, false, k.url, ct, disp(k.c))
+            throw Exception("HTTP $code")
+        } finally {
+            k.c.disconnect()
+        }
+    }
+
+    private fun download(d: Item, p: Probe, tmp: File, tag: String, show: Boolean) {
         val sv = d.saves.getOrPut(tag) { TrackSave() }
         if (sv.complete && tmp.exists() && tmp.length() > 0L) {
             d.done.addAndGet(tmp.length())
             return
         }
-        val start = d.done.get()
         if (p.ranges && p.total > 2_000_000L) {
             try {
-                multi(d, p, tmp, sv)
+                multi(d, p, tmp, sv, show)
                 sv.complete = true
                 return
             } catch (e: Exception) {
                 if (d.cancelled) throw e
-                d.done.set(start)
-                d.parts = null
-                d.secBounds = null
-                d.conns = 0
+                d.done.addAndGet(-sv.tally.get())
+                sv.tally.set(0)
+                if (show) {
+                    d.parts = null
+                    d.secBounds = null
+                    d.conns = 0
+                }
                 sv.kind = ""
                 sv.parts = null
                 sv.bounds = null
@@ -883,8 +949,10 @@ object Dm {
 
     // Çok parçalı (IDM tarzı): dosya 8 bölüme ayrılır, her bağlantı kendi bölümünü indirir.
     // Bağlantısı biten, en çok işi kalan bölümün sonundan parça çalar (hız hiç düşmez).
+    // Bir parça 3,5 sn'den uzun süre hiç veri getirmezse (takılma) boşta kalan bağlantı aynı parçayı
+    // paralel olarak ister; hangisi önce bitirirse onu kullanır, takılanı keser.
     // İlerleme diske kaydedilir; uygulama kapanıp açılsa da biten parçalar yeniden indirilmez.
-    private fun multi(d: Item, p: Probe, tmp: File, sv: TrackSave) {
+    private fun multi(d: Item, p: Probe, tmp: File, sv: TrackSave, show: Boolean) {
         val size = p.total
         val ob = sv.bounds
         val op = sv.parts
@@ -903,7 +971,8 @@ object Dm {
             chunk = (size / 64).coerceIn(256L * 1024, 8L shl 20)
             val n0 = ((size + chunk - 1) / chunk).toInt()
             st = ByteArray(n0)
-            val w0 = minOf(connections.coerceAtLeast(1), n0)
+            val cap = if (show) connections.coerceAtLeast(1) else minOf(connections.coerceAtLeast(1), 4)
+            val w0 = minOf(cap, n0)
             bounds = IntArray(w0 + 1) { (it.toLong() * n0 / w0).toInt() }
             sv.kind = "multi"
             sv.size = size
@@ -917,15 +986,21 @@ object Dm {
         for (i in 0 until n) {
             if (st[i].toInt() == 2) have += minOf(chunk, size - i.toLong() * chunk)
         }
+        sv.tally.set(have)
         if (have > 0) d.done.addAndGet(have)
-        d.secBounds = bounds
-        d.parts = st
+        if (show) {
+            d.secBounds = bounds
+            d.parts = st
+            d.conns = workers
+        }
         val queues = Array(workers) { ConcurrentLinkedDeque<Int>() }
         for (k in 0 until workers) for (i in bounds[k] until bounds[k + 1]) if (st[i].toInt() != 2) queues[k].add(i)
         val failure = AtomicReference<Exception?>(null)
-        d.conns = workers
         val alive = AtomicInteger(workers)
         val limits = AtomicInteger(0)
+        val prog = AtomicLongArray(n)
+        val fetchers = AtomicIntegerArray(n)
+        val live = Array(n) { ConcurrentHashMap.newKeySet<HttpURLConnection>() }
         val threads = (0 until workers).map { k ->
             Thread {
                 var raf: RandomAccessFile? = null
@@ -935,26 +1010,57 @@ object Dm {
                     while (!d.cancelled && failure.get() == null) {
                         gate(d)
                         if (d.cancelled) break
-                        val i = queues[k].pollFirst() ?: steal(queues, k) ?: break
-                        st[i] = 1
-                        val s = i.toLong() * chunk
+                        var i: Int? = queues[k].pollFirst() ?: steal(queues, k)
+                        var hedged = false
+                        if (i == null) {
+                            val h = pickStalled(st, prog, fetchers)
+                            if (h >= 0) {
+                                i = h
+                                hedged = true
+                            } else {
+                                var pending = false
+                                for (x in st) if (x.toInt() != 2) pending = true
+                                if (!pending) break
+                                Thread.sleep(250)
+                                continue
+                            }
+                        }
+                        val ci: Int = i ?: continue
+                        if (!hedged) st[ci] = 1
+                        prog.set(ci, System.currentTimeMillis())
+                        fetchers.incrementAndGet(ci)
+                        val s = ci.toLong() * chunk
                         val e = minOf(size - 1, s + chunk - 1)
                         try {
-                            fetchChunk(d, p, r, s, e)
-                            if (!d.cancelled) st[i] = 2
+                            fetchChunk(d, p, r, s, e, sv.tally, !hedged, { st[ci].toInt() == 2 },
+                                { prog.set(ci, System.currentTimeMillis()) }, live[ci])
+                            if (!d.cancelled && st[ci].toInt() != 2) {
+                                st[ci] = 2
+                                // Aynı parçayı hâlâ bekleyen (takılmış) bağlantıları kes
+                                for (c in live[ci]) {
+                                    try {
+                                        c.disconnect()
+                                    } catch (x: Exception) {
+                                    }
+                                }
+                            }
                         } catch (ex: LimitEx) {
-                            queues[k].addFirst(i)
-                            st[i] = 0
-                            if (limits.incrementAndGet() > 40) {
-                                failure.compareAndSet(null, ex)
-                            } else if (alive.get() > 1) {
-                                alive.decrementAndGet()
-                                break
-                            } else {
-                                Thread.sleep(2000)
+                            if (!hedged) {
+                                queues[k].addFirst(ci)
+                                st[ci] = 0
+                                if (limits.incrementAndGet() > 40) {
+                                    failure.compareAndSet(null, ex)
+                                } else if (alive.get() > 1) {
+                                    alive.decrementAndGet()
+                                    break
+                                } else {
+                                    Thread.sleep(2000)
+                                }
                             }
                         } catch (ex: Exception) {
-                            failure.compareAndSet(null, ex)
+                            if (!hedged && st[ci].toInt() != 2) failure.compareAndSet(null, ex)
+                        } finally {
+                            fetchers.decrementAndGet(ci)
                         }
                     }
                 } catch (ex: Exception) {
@@ -972,6 +1078,10 @@ object Dm {
         if (f != null) throw f
         if (d.cancelled) throw Exception("İptal")
         if (st.any { it.toInt() != 2 }) throw Exception("Eksik parça kaldı")
+        // Yedek (paralel) isteklerin saymadığı baytları tamamla: ilerleme tam görünsün
+        val got = sv.tally.get()
+        if (got < size) d.done.addAndGet(size - got)
+        sv.tally.set(size)
     }
 
     // Boşta kalan bağlantı, en çok parçası kalan bölümün sonundan bir parça alır.
@@ -993,13 +1103,34 @@ object Dm {
         }
     }
 
-    private fun fetchChunk(d: Item, p: Probe, raf: RandomAccessFile, start: Long, end: Long) {
+    // 3,5 saniyedir hiç veri gelmeyen (takılmış) en eski parçayı bulur; yoksa -1.
+    private fun pickStalled(st: ByteArray, prog: AtomicLongArray, fetchers: AtomicIntegerArray): Int {
+        val now = System.currentTimeMillis()
+        var best = -1
+        var oldest = Long.MAX_VALUE
+        for (i in st.indices) {
+            if (st[i].toInt() != 1 || fetchers.get(i) >= 2) continue
+            val last = prog.get(i)
+            if (now - last > 3500L && last < oldest) {
+                oldest = last
+                best = i
+            }
+        }
+        return best
+    }
+
+    private fun fetchChunk(
+        d: Item, p: Probe, raf: RandomAccessFile, start: Long, end: Long,
+        tally: AtomicLong, count: Boolean, isDone: () -> Boolean, tick: () -> Unit,
+        live: MutableSet<HttpURLConnection>
+    ) {
         var pos = start
         var tries = 0
-        while (pos <= end && !d.cancelled) {
+        while (pos <= end && !d.cancelled && !isDone()) {
             try {
                 val u = if (tries % 2 == 0) p.finalUrl else d.f.url
-                val k = dopen(d, u, "bytes=$pos-$end")
+                val k = dopen(d, u, "bytes=$pos-$end", 10000, 15000)
+                live.add(k.c)
                 try {
                     val code = k.code
                     if (code == 429 || code == 503) throw LimitEx("HTTP $code")
@@ -1007,7 +1138,7 @@ object Dm {
                     val ins = k.c.inputStream
                     raf.seek(pos)
                     val buf = ByteArray(131072)
-                    while (!d.cancelled) {
+                    while (!d.cancelled && !isDone()) {
                         if (d.paused) gate(d)
                         val n = ins.read(buf)
                         if (n < 0) break
@@ -1015,7 +1146,11 @@ object Dm {
                         val w = if (n > remaining) remaining.toInt() else n
                         raf.write(buf, 0, w)
                         pos += w
-                        d.done.addAndGet(w.toLong())
+                        if (count) {
+                            d.done.addAndGet(w.toLong())
+                            tally.addAndGet(w.toLong())
+                        }
+                        tick()
                         if (pos > end) break
                     }
                     try {
@@ -1023,23 +1158,23 @@ object Dm {
                     } catch (x: Exception) {
                     }
                 } finally {
+                    live.remove(k.c)
                     k.c.disconnect()
                 }
-                if (pos <= end && !d.cancelled) throw Exception("Bağlantı kesildi")
+                if (pos <= end && !d.cancelled && !isDone()) throw Exception("Bağlantı kesildi")
             } catch (e: LimitEx) {
                 throw e
             } catch (e: Exception) {
-                if (d.cancelled) return
+                if (d.cancelled || isDone()) return
                 tries++
                 if (tries > 8) throw e
-                Thread.sleep(minOf(4000L, 700L * tries))
+                Thread.sleep(minOf(2000L, 300L * tries))
             }
         }
     }
 
     // Tek bağlantı: kopunca kaldığı yerden devam eder (sunucu destekliyorsa).
     private fun single(d: Item, p: Probe, tmp: File, sv: TrackSave) {
-        val base = d.done.get()
         var pos = 0L
         if (p.ranges && sv.kind == "single" && sv.pos > 0 && tmp.exists() && tmp.length() >= sv.pos) pos = sv.pos
         sv.kind = "single"
@@ -1057,9 +1192,9 @@ object Dm {
                     try {
                         val code = k.code
                         if (pos > 0 && code == 200) {
+                            d.done.addAndGet(-pos)
                             pos = 0L
                             sv.pos = 0L
-                            d.done.set(base)
                             raf.setLength(0)
                         } else if (code != 200 && code != 206) {
                             throw Exception("HTTP $code")
