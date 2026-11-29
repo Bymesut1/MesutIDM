@@ -1359,6 +1359,12 @@ class MainActivity : Activity() {
                 val pct = if (d.total > 0) minOf(100L, d.done.get() * 100 / d.total).toInt() else 0
                 "%$pct  ${U.fmt(d.done.get())} / ${if (d.total > 0) (if (d.segMode) "~" else "") + U.fmt(d.total) else "?"}  ${U.fmt(d.speed)}/s" + (if (d.conns > 0) "  •  ${d.conns} bağlantı" else "")
             }
+        "Duraklatıldı" ->
+            if (d.segments) "⏸ Duraklatıldı  ${d.done.get()} / ${d.total} parça\nSeçenekler için dokun"
+            else {
+                val pct = if (d.total > 0) minOf(100L, d.done.get() * 100 / d.total).toInt() else 0
+                "⏸ Duraklatıldı  %$pct  ${U.fmt(d.done.get())} / ${if (d.total > 0) (if (d.segMode) "~" else "") + U.fmt(d.total) else "?"}\nSeçenekler için dokun"
+            }
         "Birleştiriliyor" -> {
             val pct = if (d.total > 0) minOf(100L, d.done.get() * 100 / d.total).toInt() else 0
             "Video + ses birleştiriliyor… %$pct"
@@ -1419,10 +1425,11 @@ class MainActivity : Activity() {
                     else -> 0
                 }
                 row.addView(pb)
-                val pparts = d.parts ?: d.segState?.let { bucketize(it, 64) }
+                val pparts = d.parts
                 if (pparts != null && !d.segments) {
                     val bar = PartsBar(this@MainActivity)
                     bar.parts = pparts
+                    bar.bounds = d.secBounds
                     bar.allDone = d.state == "Bitti"
                     row.addView(bar, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
                 }
@@ -1465,7 +1472,8 @@ class MainActivity : Activity() {
                 if (d != null && d.state != "İndiriliyor" && d.state != "Bekliyor" &&
                     d.state != "Birleştiriliyor" && d.state != "Kaydediliyor"
                 ) {
-                    Dm.items.remove(d)
+                    // Duraklatılmış indirmeyi de (yarım dosyalarıyla birlikte) buradan silebilirsin
+                    Dm.discard(d)
                     dlAdapter.notifyDataSetChanged()
                 }
             } else {
@@ -1575,13 +1583,38 @@ class MainActivity : Activity() {
             } catch (e: ActivityNotFoundException) {
                 Toast.makeText(this, "Açacak uygulama yok. Dosya: İndirilenler/IDM", Toast.LENGTH_LONG).show()
             }
-        } else if (d.state == "İndiriliyor" || d.state == "Bekliyor") {
-            d.cancelled = true
-        } else if (d.state == "Hata" || d.state == "İptal") {
-            Dm.retry(this, d)
-            dlAdapter.notifyDataSetChanged()
-            toast("Tekrar deneniyor")
+        } else if (d.state != "Bitti") {
+            showDlMenu(d)
         }
+    }
+
+    // İndirmeye bir kez dokununca: Durdur / Devam et / Yeniden başlat / İptal
+    private fun showDlMenu(d: Item) {
+        val opts = arrayOf("Durdur", "Devam et", "Yeniden başlat", "İptal")
+        AlertDialog.Builder(this)
+            .setTitle(d.name)
+            .setItems(opts) { _, i ->
+                when (i) {
+                    0 -> toast(if (Dm.pause(d)) "Durduruldu" else "Bu aşamada durdurulamaz")
+                    1 -> {
+                        if (Dm.resume(this, d)) {
+                            toast("Devam ediyor")
+                        } else if (d.state == "Hata" || d.state == "İptal") {
+                            Dm.retry(this, d)
+                            toast("Baştan başlatıldı")
+                        } else {
+                            toast("İndirme zaten devam ediyor")
+                        }
+                    }
+                    2 -> {
+                        Dm.restart(this, d)
+                        toast("Yeniden başlatıldı")
+                    }
+                    else -> toast(if (Dm.cancel(d)) "İptal edildi" else "İndirme zaten durmuş")
+                }
+                dlAdapter.notifyDataSetChanged()
+            }
+            .show()
     }
 
     // ------------------------------------------------------------------ Menü
