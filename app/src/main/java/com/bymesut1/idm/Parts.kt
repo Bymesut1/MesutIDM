@@ -30,3 +30,25 @@ class PartsBar(ctx: Context) : View(ctx) {
         }
     }
 }
+
+/** Binlerce parçayı (HLS) ekrana sığacak kadar kovaya indirger: 2 = hepsi bitti, 1 = iniyor/kısmen bitti, 0 = bekliyor. */
+fun bucketize(src: ByteArray, buckets: Int = 64): ByteArray {
+    val n = src.size
+    if (n <= buckets) return src.copyOf()
+    val out = ByteArray(buckets)
+    for (b in 0 until buckets) {
+        val from = (b.toLong() * n / buckets).toInt()
+        val to = maxOf(from + 1, ((b + 1).toLong() * n / buckets).toInt())
+        var done = 0
+        var any = false
+        for (i in from until to) {
+            val v = src[i].toInt()
+            if (v == 2) {
+                done++
+                any = true
+            } else if (v == 1) any = true
+        }
+        out[b] = if (done == to - from) 2 else if (any) 1 else 0
+    }
+    return out
+}
