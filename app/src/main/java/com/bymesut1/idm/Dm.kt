@@ -771,6 +771,7 @@ object Dm {
             alive(d)
             d.state = "Kaydediliyor"
             if (r.ok) {
+                if (r.syncUs != 0L) d.note = "Ses-görüntü kayması otomatik düzeltildi (${r.syncUs / 1000} ms)"
                 d.name = "$base.${r.ext}"
                 d.uri = publish(o, d.name)
             } else {
@@ -785,6 +786,7 @@ object Dm {
             alive(d)
             d.state = "Kaydediliyor"
             if (r.ok) {
+                if (r.syncUs != 0L) d.note = "Ses-görüntü kayması otomatik düzeltildi (${r.syncUs / 1000} ms)"
                 d.name = "$base.${r.ext}"
                 d.uri = publish(o, d.name)
             } else {
