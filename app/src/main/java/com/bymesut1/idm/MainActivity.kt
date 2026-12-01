@@ -465,6 +465,8 @@ class MainActivity : Activity() {
     private val cleanFetchOn: Boolean get() = cleanMode > 0
     private fun cleanName(): String = when (cleanMode) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
 
+    private val rapidFamilyRe = Regex("rapidrame|rapidvid|hdfilmcehennemi\\.mobi", RegexOption.IGNORE_CASE)
+
     private fun originOf(u: String): String = try {
         val x = java.net.URL(u)
         x.protocol + "://" + x.host + (if (x.port != -1 && x.port != x.defaultPort) ":" + x.port else "")
@@ -493,6 +495,9 @@ class MainActivity : Activity() {
     private fun cleanFetch(t: Tab, r: WebResourceRequest, depth: Int = 0): WebResourceResponse? {
         val url = r.url.toString()
         if (!url.startsWith("http") || r.method != "GET") return null
+        // Rapidrame ailesi: belge, token, m3u8 ve segmentlerin hepsi aynı ağ yığınından (WebView) gitsin.
+        // Token bir yığınla (HttpURLConnection) üretilip başka yığınla (WebView) kullanılınca oynatıcı 232011 veriyordu.
+        if (!r.isForMainFrame && rapidFamilyRe.containsMatchIn(U.host(url))) return null
         val rh = r.requestHeaders ?: return null
         if (rh.keys.any { it.equals("Range", true) }) return null
         val accept = rh.entries.firstOrNull { it.key.equals("Accept", true) }?.value ?: ""
@@ -1141,7 +1146,7 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ Tanılama + altyazı içeriği
     private fun logNet(u: String) {
-        if (logSkipRe.containsMatchIn(u.lowercase().substringBefore('?'))) return
+        if (!rapidFamilyRe.containsMatchIn(U.host(u)) && logSkipRe.containsMatchIn(u.lowercase().substringBefore('?'))) return
         synchronized(netLog) {
             if (netLog.size >= 400) netLog.removeFirst()
             netLog.addLast(u)
