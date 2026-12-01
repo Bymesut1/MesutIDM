@@ -470,6 +470,7 @@ class MainActivity : Activity() {
     private val cleanFetchOn: Boolean get() = cleanMode > 0
     private fun cleanName(): String = when (cleanMode) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
 
+    private val cdnRe = Regex("rapidrame|rapidvid", RegexOption.IGNORE_CASE)
     private val rapidFamilyRe = Regex("rapidrame|rapidvid|hdfilmcehennemi\\.mobi|rapid\\.filmmakinesi", RegexOption.IGNORE_CASE)
 
     private fun originOf(u: String): String = try {
@@ -500,15 +501,15 @@ class MainActivity : Activity() {
     private fun cleanFetch(t: Tab, r: WebResourceRequest, depth: Int = 0): WebResourceResponse? {
         val url = r.url.toString()
         if (!url.startsWith("http") || r.method != "GET") return null
-        // Rapidrame ailesi: belge, token, m3u8 ve segmentlerin hepsi aynı ağ yığınından (WebView) gitsin.
-        // Token bir yığınla (HttpURLConnection) üretilip başka yığınla (WebView) kullanılınca oynatıcı 232011 veriyordu.
-        if (!r.isForMainFrame && rapidFamilyRe.containsMatchIn(U.host(url))) return null
         val rh = r.requestHeaders ?: return null
         if (rh.keys.any { it.equals("Range", true) }) return null
         val accept = rh.entries.firstOrNull { it.key.equals("Accept", true) }?.value ?: ""
         val isDoc = r.isForMainFrame || accept.contains("text/html", true)
         if (cleanMode < 2 && !isDoc && !accept.contains("json", true)) return null
-        if (cleanMode >= 2 && !isDoc) {
+        // Rapidrame CDN: segment/m3u8 de proxy'den geçsin. WebView'ın yerel isteği X-Requested-With (uygulama adı) taşıyabiliyor,
+        // sunucu "bu uygulama desteklenmiyor" diyor ya da videoyu vermiyor. Proxy bu başlığı temizler.
+        val cdn = cdnRe.containsMatchIn(U.host(url))
+        if (cleanMode >= 2 && !isDoc && !cdn) {
             val low = url.lowercase()
             if (accept.startsWith("video") || accept.startsWith("audio")) return null
             if (Regex("\\.(mp4|m4s|m3u8|ts|mpd|webm|mkv|mp3|aac|m4a)(\\?|\$)").containsMatchIn(low)) return null
