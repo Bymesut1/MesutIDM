@@ -465,6 +465,31 @@ class MainActivity : Activity() {
     private val cleanFetchOn: Boolean get() = cleanMode > 0
     private fun cleanName(): String = when (cleanMode) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
 
+    private fun originOf(u: String): String = try {
+        val x = java.net.URL(u)
+        x.protocol + "://" + x.host + (if (x.port != -1 && x.port != x.defaultPort) ":" + x.port else "")
+    } catch (e: Exception) { "" }
+
+    private fun siteOf(host: String): String {
+        val p = host.lowercase().split('.')
+        if (p.size <= 2) return host.lowercase()
+        val sld = setOf("co", "com", "org", "net", "gov", "edu", "ac")
+        return if (p[p.size - 2] in sld && p.last().length == 2) p.takeLast(3).joinToString(".") else p.takeLast(2).joinToString(".")
+    }
+
+    private fun fetchSite(from: String, to: String): String {
+        return try {
+            val a = originOf(from)
+            val b = originOf(to)
+            when {
+                a.isEmpty() || b.isEmpty() -> "cross-site"
+                a == b -> "same-origin"
+                siteOf(java.net.URL(from).host) == siteOf(java.net.URL(to).host) -> "same-site"
+                else -> "cross-site"
+            }
+        } catch (e: Exception) { "cross-site" }
+    }
+
     private fun cleanFetch(t: Tab, r: WebResourceRequest, depth: Int = 0): WebResourceResponse? {
         val url = r.url.toString()
         if (!url.startsWith("http") || r.method != "GET") return null
@@ -500,26 +525,42 @@ class MainActivity : Activity() {
             put("sec-ch-ua", "\"Chromium\";v=\"$chMajor\", \"Google Chrome\";v=\"$chMajor\", \"Not_A Brand\";v=\"24\"")
             put("sec-ch-ua-mobile", if (mob) "?1" else "?0")
             put("sec-ch-ua-platform", if (mob) "\"Android\"" else "\"Windows\"")
-            if (isDoc) {
+            // İsteği asıl başlatan çerçeve (iframe olabilir): Origin > Referer > üst sayfa
+            val hdrOrigin = rh.entries.firstOrNull { it.key.equals("Origin", true) }?.value?.takeIf { it.startsWith("http") }
+            val hdrRef = rh.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.startsWith("http") }
+            var sentOrigin: String? = hdrOrigin
+            val initiator = hdrOrigin ?: hdrRef ?: (t.web.url ?: url)
+            val xhrLike = hdrOrigin != null || rh.keys.any { it.equals("X-Requested-With", true) }
+            val asDoc = isDoc && (r.isForMainFrame || !xhrLike)
+            if (asDoc) {
                 put("Upgrade-Insecure-Requests", "1")
-                put("Sec-Fetch-Dest", if (r.isForMainFrame) "document" else "iframe")
                 put("Sec-Fetch-Mode", "navigate")
-                put("Sec-Fetch-Site", "none")
-                put("Sec-Fetch-User", "?1")
+                if (r.isForMainFrame) {
+                    put("Sec-Fetch-Dest", "document")
+                    put("Sec-Fetch-Site", "none")
+                    put("Sec-Fetch-User", "?1")
+                } else {
+                    // iframe: Chrome Sec-Fetch-User göndermez, Site gerçek ilişkiyi gösterir
+                    put("Sec-Fetch-Dest", "iframe")
+                    put("Sec-Fetch-Site", fetchSite(hdrRef ?: (t.web.url ?: url), url))
+                }
             } else {
                 val low = url.substringBefore('?').lowercase()
                 val dest = when {
-                    accept.startsWith("text/css") || low.endsWith(".css") -> "style"
-                    accept.startsWith("image") || Regex("\\.(png|jpe?g|gif|webp|avif|svg|ico)\$").containsMatchIn(low) -> "image"
+                    accept.startsWith("text/css") -> "style"
+                    accept.startsWith("image/") -> "image"
+                    xhrLike -> "empty"
                     low.endsWith(".js") || low.endsWith(".mjs") -> "script"
                     low.matches(Regex(".*\\.(woff2?|ttf|otf)\$")) -> "font"
+                    low.endsWith(".css") -> "style"
                     else -> "empty"
                 }
-                val pageHost = try { java.net.URL(t.web.url ?: url).host } catch (e: Exception) { "" }
-                val site = if (pageHost == java.net.URL(url).host) "same-origin" else "cross-site"
+                val site = fetchSite(initiator, url)
                 put("Sec-Fetch-Dest", dest)
-                put("Sec-Fetch-Mode", if (dest == "empty" || dest == "font") "cors" else "no-cors")
+                put("Sec-Fetch-Mode", if (dest == "empty" || dest == "font" || hdrOrigin != null) "cors" else "no-cors")
                 put("Sec-Fetch-Site", site)
+                // Chrome, çapraz kaynaklı fetch/XHR isteklerinde Origin gönderir
+                if (dest == "empty" && hdrOrigin == null && site != "same-origin" && hdrRef != null) { sentOrigin = originOf(hdrRef); put("Origin", sentOrigin!!) }
             }
             val cm = CookieManager.getInstance()
             cm.getCookie(url)?.let { if (it.isNotEmpty()) c.setRequestProperty("Cookie", it) }
@@ -553,6 +594,13 @@ class MainActivity : Activity() {
             val out = HashMap<String, String>()
             c.headerFields?.forEach { (k, v) ->
                 if (k != null && k.lowercase() !in drop && v.isNotEmpty()) out[k] = v.joinToString(", ")
+            }
+            if (!isDoc) {
+                val reqOrigin = sentOrigin
+                if (reqOrigin != null && out.keys.none { it.equals("Access-Control-Allow-Origin", true) } && originOf(url) != reqOrigin) {
+                    out["Access-Control-Allow-Origin"] = reqOrigin
+                    out["Access-Control-Allow-Credentials"] = "true"
+                }
             }
             val stream = if (code >= 400) (c.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0))) else c.inputStream
             val reason = c.responseMessage?.takeIf { it.isNotBlank() } ?: "OK"
@@ -818,7 +866,7 @@ class MainActivity : Activity() {
 
     // Büyük tek parça .ts dosyası mı (film) yoksa HLS parçası mı: boyuta bak
     private fun probeBigTs(t: Tab, u: String, ref: String) {
-        if (!touchOk(u) || t.found.containsKey(u) || t.tsProbes >= 25) return
+        if (!touchOk(u, ref) || t.found.containsKey(u) || t.tsProbes >= 25) return
         t.tsProbes++
         val ua = t.web.settings.userAgentString
         val ck = CookieManager.getInstance().getCookie(u) ?: ""
@@ -884,7 +932,7 @@ class MainActivity : Activity() {
     // Uzantısız / ipucu veren adresler: ilk baytlara bakıp altyazı mı diye anla
     private fun probeSubContent(t: Tab, u: String, ref: String) {
         if (!(u.startsWith("http://") || u.startsWith("https://"))) return
-        if (t.found.containsKey(u) || !touchOk(u)) return
+        if (t.found.containsKey(u) || !touchOk(u, ref)) return
         if (!t.seen.add("S" + u)) return
         if (t.seen.size > 1500) t.seen.clear()
         val ua = t.web.settings.userAgentString
@@ -927,14 +975,23 @@ class MainActivity : Activity() {
 
     // HLS master / DASH içindeki altyazı kanallarını bul
     // Bu sitelerde oynatıcının kendi isteklerine karışmayalım (tek kullanımlık / oturumlu adresler)
-    private fun touchOk(u: String): Boolean {
+    // Rapidrame / HDFilmCehennemi / FilmMakinesi: video adresleri oturumlu + tek kullanımlık.
+    // Uygulamanın kendi yoklama istekleri (bytes=0-0, playlist okuma, altyazı çekme) oynatıcıyı bozuyordu (hata 232011).
+    private val noTouchRe = Regex("hdfilmcehennemi|rapidrame|rapidvid|filmmakinesi", RegexOption.IGNORE_CASE)
+
+    private fun touchOk(u: String, ref: String = ""): Boolean {
         val h = U.host(u).lowercase()
-        return !(h.endsWith("dailymotion.com") || h.endsWith("dmcdn.net") || h.endsWith("googlevideo.com") || h.endsWith("youtube.com"))
+        if (h.endsWith("dailymotion.com") || h.endsWith("dmcdn.net") || h.endsWith("googlevideo.com") || h.endsWith("youtube.com")) return false
+        if (noTouchRe.containsMatchIn(h)) return false
+        if (ref.isNotEmpty() && noTouchRe.containsMatchIn(U.host(ref))) return false
+        val page = try { cur?.web?.url } catch (e: Exception) { null }
+        if (page != null && noTouchRe.containsMatchIn(U.host(page))) return false
+        return true
     }
 
     // HLS master / DASH içini incele: altyazı kanalları + hangi video listesinin ayrı sesi var (otomatik birleştirme)
     private fun probeSubs(t: Tab, f: Found) {
-        if (!touchOk(f.url)) return
+        if (!touchOk(f.url, f.referer)) return
         val titleBase = U.baseName(f.name)
         h.postDelayed({
             val ua = t.web.settings.userAgentString
@@ -1008,7 +1065,7 @@ class MainActivity : Activity() {
             fetchSubData(t, f)
             return
         }
-        if (!touchOk(f.url)) return
+        if (!touchOk(f.url, f.referer)) return
         val ua = t.web.settings.userAgentString
         val ck = CookieManager.getInstance().getCookie(f.url) ?: ""
         probePool.execute {
@@ -1051,7 +1108,7 @@ class MainActivity : Activity() {
     // Uzantısız ama Range ile istenen (oynatıcı) istekleri: içerik türüne bakıp karar ver.
     private fun probeAmbiguous(t: Tab, u: String, ref: String) {
         if (!(u.startsWith("http://") || u.startsWith("https://"))) return
-        if (!touchOk(u)) return
+        if (!touchOk(u, ref)) return
         if (!t.seen.add(u)) return
         if (t.seen.size > 1500) t.seen.clear()
         val ua = t.web.settings.userAgentString
@@ -1121,6 +1178,7 @@ class MainActivity : Activity() {
 
     // Altyazı bulunur bulunmaz içeriğini hemen indirip sakla (Referer'ı değiştirerek dener; kodlama korunur)
     private fun fetchSubData(t: Tab, f: Found) {
+        if (!touchOk(f.url, f.referer)) return
         val ua = t.web.settings.userAgentString
         val top = t.web.url ?: ""
         val ck = CookieManager.getInstance().getCookie(f.url) ?: ""
