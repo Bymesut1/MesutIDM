@@ -12,6 +12,7 @@ object Hook {
     if (n === 'found') _nbr9x.found(a[0], a[1], a[2]);
     else if (n === 'sub') _nbr9x.sub(a[0], a[1], a[2]);
     else if (n === 'subData') _nbr9x.subData(a[0], a[1], a[2], a[3], a[4]);
+    else if (n === 'log') _nbr9x.log(a[0]);
   }
   // IDM köprüsü henüz hazır değilse kayıt kaybolmasın: kuyruğa al, hazır olunca gönder
   function send(n, a){
@@ -137,9 +138,39 @@ object Hook {
     } catch (e) {}
   }
 
+  // ---- Tanılama: oynatıcı iframe'lerinde (rapid) JW hatalarını ve başarısız XHR'ları günlüğe yaz ----
+  var __rapid = false;
+  try { __rapid = (window !== window.top) && /rapid|hdfilmcehennemi\.mobi/i.test(location.hostname); } catch (e) {}
+  if (__rapid) {
+    try {
+      var jt = setInterval(function(){
+        try {
+          if (typeof jwplayer === 'function') {
+            var jp = jwplayer();
+            if (jp && jp.on && typeof jp.getState === 'function' && jp.getState() && !jp.__idmErr) {
+              jp.__idmErr = 1;
+              var lg = function(n, e){
+                try {
+                  var o = {};
+                  for (var k in e) { try { o[k] = (typeof e[k] === 'object') ? String(e[k]) : e[k]; } catch (x) {} }
+                  send('log', [n + ' ' + JSON.stringify(o)]);
+                } catch (x) {}
+              };
+              jp.on('error', function(e){ lg('JW error', e); });
+              jp.on('setupError', function(e){ lg('JW setupError', e); });
+              jp.on('warning', function(e){ lg('JW warning', e); });
+            }
+          }
+        } catch (e) {}
+      }, 400);
+      setTimeout(function(){ clearInterval(jt); }, 90000);
+    } catch (e) {}
+  }
+
   var xo = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(m, u){
     var self = this, url = u;
+    if (__rapid) this.addEventListener('loadend', function(){ try { if (self.status >= 400 || self.status === 0) send('log', ['XHR ' + self.status + ' ' + url]); } catch (e) {} });
     this.addEventListener('readystatechange', function(){
       if (self.readyState === 2) {
         try { chk(url, self.getResponseHeader('content-type'), self.getResponseHeader('content-length')); } catch (e) {}
