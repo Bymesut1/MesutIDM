@@ -146,6 +146,11 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun log(msg: String) {
+            logNet("JS " + msg.take(500), true)
+        }
+
+        @JavascriptInterface
         fun saveReport(name: String, text: String) {
             try {
                 val cv = android.content.ContentValues().apply {
@@ -465,7 +470,7 @@ class MainActivity : Activity() {
     private val cleanFetchOn: Boolean get() = cleanMode > 0
     private fun cleanName(): String = when (cleanMode) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
 
-    private val rapidFamilyRe = Regex("rapidrame|rapidvid|hdfilmcehennemi\\.mobi", RegexOption.IGNORE_CASE)
+    private val rapidFamilyRe = Regex("rapidrame|rapidvid|hdfilmcehennemi\\.mobi|rapid\\.filmmakinesi", RegexOption.IGNORE_CASE)
 
     private fun originOf(u: String): String = try {
         val x = java.net.URL(u)
@@ -709,6 +714,22 @@ class MainActivity : Activity() {
             return externalScheme(u)
         }
 
+        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+            try {
+                val u = request?.url?.toString() ?: return
+                if (rapidFamilyRe.containsMatchIn(U.host(u))) logNet("HTTP " + (errorResponse?.statusCode ?: 0) + " " + u, true)
+            } catch (e: Exception) {
+            }
+        }
+
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
+            try {
+                val u = request?.url?.toString() ?: return
+                if (rapidFamilyRe.containsMatchIn(U.host(u))) logNet("ERR " + (error?.errorCode ?: 0) + " " + (error?.description ?: "") + " " + u, true)
+            } catch (e: Exception) {
+            }
+        }
+
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             if (t === cur && url != null) urlBar.setText(url)
         }
@@ -730,6 +751,19 @@ class MainActivity : Activity() {
     }
 
     private fun chrome(t: Tab) = object : WebChromeClient() {
+        override fun onConsoleMessage(m: android.webkit.ConsoleMessage?): Boolean {
+            try {
+                if (m != null && m.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                    val src = m.sourceId() ?: ""
+                    if (Regex("rapid|jwpcdn|hls", RegexOption.IGNORE_CASE).containsMatchIn(src)) {
+                        logNet("CONSOLE " + m.message().take(300) + " @" + src.substringAfterLast('/') + ":" + m.lineNumber(), true)
+                    }
+                }
+            } catch (e: Exception) {
+            }
+            return super.onConsoleMessage(m)
+        }
+
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
             if (t === cur) {
                 progress.progress = newProgress
@@ -1145,8 +1179,14 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------ Tanılama + altyazı içeriği
-    private fun logNet(u: String) {
-        if (!rapidFamilyRe.containsMatchIn(U.host(u)) && logSkipRe.containsMatchIn(u.lowercase().substringBefore('?'))) return
+    private fun logNet(u: String, force: Boolean = false) {
+        if (!force) {
+            val path = u.lowercase().substringBefore('?')
+            val rapid = rapidFamilyRe.containsMatchIn(U.host(u))
+            // Rapid ailesinde segment (.ts/.m4s) dışındaki her şeyi (resim uzantılı olanlar dahil) göster
+            if (path.endsWith(".ts") || path.endsWith(".m4s")) return
+            if (!rapid && logSkipRe.containsMatchIn(path)) return
+        }
         synchronized(netLog) {
             if (netLog.size >= 400) netLog.removeFirst()
             netLog.addLast(u)
