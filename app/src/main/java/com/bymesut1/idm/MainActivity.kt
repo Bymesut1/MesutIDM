@@ -231,6 +231,7 @@ class MainActivity : Activity() {
         Dm.setup(this)
         Dm.connections = getSharedPreferences("idm", MODE_PRIVATE).getInt("conns", 8)
         cleanMode = getSharedPreferences("idm", MODE_PRIVATE).getInt("cleanMode", 2)
+        loadSiteModes()
         hist = HistoryDb(applicationContext)
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         initIdentity()
@@ -464,7 +465,38 @@ class MainActivity : Activity() {
     // ---- Sunucu tarafı WebView tespiti: belge/JSON isteklerini kendimiz Chrome başlıklarıyla yapıyoruz ----
     @Volatile private var cleanMode = 2   // 0 = kapalı, 1 = sadece sayfalar, 2 = tüm GET istekleri
     private val cleanFetchOn: Boolean get() = cleanMode > 0
-    private fun cleanName(): String = when (cleanMode) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
+    private fun modeName(m: Int): String = when (m) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
+    private fun cleanName(): String = modeName(cleanMode)
+
+    // Her site için ayrı Chrome başlık modu hatırlanır (kayıtlı alan adı -> mod). Kayıt yoksa genel mod geçerli.
+    private val siteModes = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun loadSiteModes() {
+        try {
+            val s = getSharedPreferences("idm", MODE_PRIVATE).getString("siteModes", "") ?: ""
+            for (e in s.split(';')) {
+                val i = e.lastIndexOf('=')
+                if (i > 0) e.substring(i + 1).toIntOrNull()?.let { siteModes[e.substring(0, i)] = it }
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun saveSiteModes() {
+        val s = siteModes.entries.joinToString(";") { it.key + "=" + it.value }
+        getSharedPreferences("idm", MODE_PRIVATE).edit().putString("siteModes", s).apply()
+    }
+
+    private fun siteModeOf(t: Tab): Int {
+        val k = regDomain(hostOf(t.web.url ?: t.topUrl))
+        return if (k.isEmpty()) cleanMode else (siteModes[k] ?: cleanMode)
+    }
+
+    private fun modeFor(t: Tab, r: WebResourceRequest?): Int {
+        val h = if (r != null && r.isForMainFrame) hostOf(r.url.toString()) else hostOf(t.topUrl)
+        val k = regDomain(h)
+        return if (k.isEmpty()) cleanMode else (siteModes[k] ?: cleanMode)
+    }
 
     private fun hostOf(u: String?): String = try {
         java.net.URL(u).host?.lowercase() ?: ""
@@ -487,15 +519,13 @@ class MainActivity : Activity() {
         if (rh.keys.any { it.equals("Range", true) }) return null
         val accept = rh.entries.firstOrNull { it.key.equals("Accept", true) }?.value ?: ""
         val isDoc = r.isForMainFrame || accept.contains("text/html", true)
-        // KURAL: Sadece sayfanın KENDİ sitesine (aynı alan adı / alt alan adları) giden istekler Chrome başlıklarıyla
-        // yeniden yapılır. Oynatıcı (iframe), CDN, reklam/analiz gibi başka sitelerin istekleri WebView'a bırakılır:
-        // "kapalı" modda oynayan her şey böylece "HER ŞEY" modunda da aynen oynar.
         val topU = t.topUrl.ifEmpty { url }
         val topHost = hostOf(topU)
         val reqHost = hostOf(url)
-        if (!r.isForMainFrame && regDomain(topHost) != regDomain(reqHost)) return null
-        if (cleanMode < 2 && !isDoc && !accept.contains("json", true)) return null
-        if (cleanMode >= 2 && !isDoc) {
+        val mode = modeFor(t, r)
+        if (mode <= 0) return null
+        if (mode < 2 && !isDoc && !accept.contains("json", true)) return null
+        if (mode >= 2 && !isDoc) {
             val low = url.lowercase()
             if (accept.startsWith("video") || accept.startsWith("audio")) return null
             if (Regex("\\.(mp4|m4s|m3u8|ts|mpd|webm|mkv|mp3|aac|m4a)(\\?|\$)").containsMatchIn(low)) return null
@@ -560,8 +590,8 @@ class MainActivity : Activity() {
             cm.getCookie(url)?.let { if (it.isNotEmpty()) c.setRequestProperty("Cookie", it) }
 
             val code = c.responseCode
-            // Chrome-başlıklı istek hata verirse (ör. Cloudflare engeli) WebView kendi yoluyla denesin
-            if (code >= 400) { c.disconnect(); return null }
+            // Sayfa dışı isteklerde Chrome-başlıklı istek hata verirse WebView kendi yoluyla denesin
+            if (code >= 400 && !isDoc) { c.disconnect(); return null }
             c.headerFields?.get("Set-Cookie")?.forEach { cm.setCookie(url, it) }
             c.headerFields?.get("set-cookie")?.forEach { cm.setCookie(url, it) }
             cm.flush()
@@ -683,7 +713,8 @@ class MainActivity : Activity() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             val r = request ?: return null
             if (r.method == "GET") sniff(t, r)
-            return if (cleanFetchOn) cleanFetch(t, r) else null
+            if (r.isForMainFrame && r.url.toString().startsWith("http")) t.topUrl = r.url.toString()
+            return if (modeFor(t, r) > 0) cleanFetch(t, r) else null
         }
 
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -1688,7 +1719,7 @@ class MainActivity : Activity() {
             "İndirme bağlantı sayısı: ${Dm.connections}",
             "Sayfa izleyici (JS): " + (if (t.hook != null) "AÇIK" else "kapalı"),
             "Kimlik raporu kaydet (İndirilenler)",
-            "Chrome başlık modu: " + cleanName()
+            "Chrome başlık modu (bu site): " + modeName(siteModeOf(t))
         )
         AlertDialog.Builder(this)
             .setItems(items) { _, i ->
@@ -1718,9 +1749,16 @@ class MainActivity : Activity() {
                         toast("Rapor hazırlanıyor…")
                     }
                     else -> {
-                        cleanMode = (cleanMode + 1) % 3
-                        getSharedPreferences("idm", MODE_PRIVATE).edit().putInt("cleanMode", cleanMode).apply()
-                        toast("Chrome başlık modu: " + cleanName())
+                        val k = regDomain(hostOf(t.web.url ?: t.topUrl))
+                        val nm = (siteModeOf(t) + 1) % 3
+                        if (k.isEmpty()) {
+                            cleanMode = nm
+                            getSharedPreferences("idm", MODE_PRIVATE).edit().putInt("cleanMode", cleanMode).apply()
+                        } else {
+                            siteModes[k] = nm
+                            saveSiteModes()
+                        }
+                        toast("Chrome başlık modu: " + modeName(nm) + (if (k.isEmpty()) "" else " ($k için hatırlanacak)"))
                         t.web.reload()
                     }
                 }
