@@ -72,6 +72,7 @@ class MainActivity : Activity() {
         var tsProbes = 0
         var hook: ScriptHandler? = null
         var desktop = false
+        @Volatile var topUrl = ""   // şu an açık olan ana sayfanın adresi (ağ iş parçacığından güvenle okunur)
     }
 
     private val HOME = "https://www.google.com"
@@ -143,11 +144,6 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun subData(url: String, page: String, label: String, ext: String, text: String) {
             runOnUiThread { addSub(tab, url, page, label, ext, text) }
-        }
-
-        @JavascriptInterface
-        fun log(msg: String) {
-            logNet("JS " + msg.take(500), true)
         }
 
         @JavascriptInterface
@@ -470,32 +466,18 @@ class MainActivity : Activity() {
     private val cleanFetchOn: Boolean get() = cleanMode > 0
     private fun cleanName(): String = when (cleanMode) { 0 -> "kapalı"; 1 -> "SAYFALAR"; else -> "HER ŞEY" }
 
-    private val cdnRe = Regex("rapidrame|rapidvid", RegexOption.IGNORE_CASE)
-    private val rapidFamilyRe = Regex("rapidrame|rapidvid|hdfilmcehennemi\\.mobi|rapid\\.filmmakinesi", RegexOption.IGNORE_CASE)
-
-    private fun originOf(u: String): String = try {
-        val x = java.net.URL(u)
-        x.protocol + "://" + x.host + (if (x.port != -1 && x.port != x.defaultPort) ":" + x.port else "")
-    } catch (e: Exception) { "" }
-
-    private fun siteOf(host: String): String {
-        val p = host.lowercase().split('.')
-        if (p.size <= 2) return host.lowercase()
-        val sld = setOf("co", "com", "org", "net", "gov", "edu", "ac")
-        return if (p[p.size - 2] in sld && p.last().length == 2) p.takeLast(3).joinToString(".") else p.takeLast(2).joinToString(".")
+    private fun hostOf(u: String?): String = try {
+        java.net.URL(u).host?.lowercase() ?: ""
+    } catch (e: Exception) {
+        ""
     }
 
-    private fun fetchSite(from: String, to: String): String {
-        return try {
-            val a = originOf(from)
-            val b = originOf(to)
-            when {
-                a.isEmpty() || b.isEmpty() -> "cross-site"
-                a == b -> "same-origin"
-                siteOf(java.net.URL(from).host) == siteOf(java.net.URL(to).host) -> "same-site"
-                else -> "cross-site"
-            }
-        } catch (e: Exception) { "cross-site" }
+    // Kayıtlı alan adı (www.site.com -> site.com, x.com.tr -> x.com.tr)
+    private fun regDomain(h: String): String {
+        val p = h.lowercase().split('.')
+        if (p.size <= 2) return h.lowercase()
+        val sld = setOf("co", "com", "net", "org", "gov", "edu", "gen", "web", "av", "k12", "bel", "biz", "info")
+        return if (p[p.size - 2] in sld && p.last().length == 2) p.takeLast(3).joinToString(".") else p.takeLast(2).joinToString(".")
     }
 
     private fun cleanFetch(t: Tab, r: WebResourceRequest, depth: Int = 0): WebResourceResponse? {
@@ -505,11 +487,15 @@ class MainActivity : Activity() {
         if (rh.keys.any { it.equals("Range", true) }) return null
         val accept = rh.entries.firstOrNull { it.key.equals("Accept", true) }?.value ?: ""
         val isDoc = r.isForMainFrame || accept.contains("text/html", true)
+        // KURAL: Sadece sayfanın KENDİ sitesine (aynı alan adı / alt alan adları) giden istekler Chrome başlıklarıyla
+        // yeniden yapılır. Oynatıcı (iframe), CDN, reklam/analiz gibi başka sitelerin istekleri WebView'a bırakılır:
+        // "kapalı" modda oynayan her şey böylece "HER ŞEY" modunda da aynen oynar.
+        val topU = t.topUrl.ifEmpty { url }
+        val topHost = hostOf(topU)
+        val reqHost = hostOf(url)
+        if (!r.isForMainFrame && regDomain(topHost) != regDomain(reqHost)) return null
         if (cleanMode < 2 && !isDoc && !accept.contains("json", true)) return null
-        // Rapidrame CDN: segment/m3u8 de proxy'den geçsin. WebView'ın yerel isteği X-Requested-With (uygulama adı) taşıyabiliyor,
-        // sunucu "bu uygulama desteklenmiyor" diyor ya da videoyu vermiyor. Proxy bu başlığı temizler.
-        val cdn = cdnRe.containsMatchIn(U.host(url))
-        if (cleanMode >= 2 && !isDoc && !cdn) {
+        if (cleanMode >= 2 && !isDoc) {
             val low = url.lowercase()
             if (accept.startsWith("video") || accept.startsWith("audio")) return null
             if (Regex("\\.(mp4|m4s|m3u8|ts|mpd|webm|mkv|mp3|aac|m4a)(\\?|\$)").containsMatchIn(low)) return null
@@ -536,49 +522,46 @@ class MainActivity : Activity() {
             put("sec-ch-ua", "\"Chromium\";v=\"$chMajor\", \"Google Chrome\";v=\"$chMajor\", \"Not_A Brand\";v=\"24\"")
             put("sec-ch-ua-mobile", if (mob) "?1" else "?0")
             put("sec-ch-ua-platform", if (mob) "\"Android\"" else "\"Windows\"")
-            // İsteği asıl başlatan çerçeve (iframe olabilir): Origin > Referer > üst sayfa
-            val hdrOrigin = rh.entries.firstOrNull { it.key.equals("Origin", true) }?.value?.takeIf { it.startsWith("http") }
-            val hdrRef = rh.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.startsWith("http") }
-            var sentOrigin: String? = hdrOrigin
-            val initiator = hdrOrigin ?: hdrRef ?: (t.web.url ?: url)
-            val xhrLike = hdrOrigin != null || rh.keys.any { it.equals("X-Requested-With", true) }
-            val asDoc = isDoc && (r.isForMainFrame || !xhrLike)
-            if (asDoc) {
+            // İsteği başlatan sayfanın adresi (Origin / Referer yoksa ana sayfa)
+            val oh = rh.entries.firstOrNull { it.key.equals("Origin", true) }?.value
+            val rf = rh.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+            val initHost = hostOf(oh ?: rf ?: topU)
+            val siteRel = when {
+                initHost == reqHost -> "same-origin"
+                regDomain(initHost) == regDomain(reqHost) -> "same-site"
+                else -> "cross-site"
+            }
+            if (isDoc) {
                 put("Upgrade-Insecure-Requests", "1")
+                put("Sec-Fetch-Dest", if (r.isForMainFrame) "document" else "iframe")
                 put("Sec-Fetch-Mode", "navigate")
                 if (r.isForMainFrame) {
-                    put("Sec-Fetch-Dest", "document")
-                    put("Sec-Fetch-Site", "none")
+                    put("Sec-Fetch-Site", if (rf == null) "none" else siteRel)
                     put("Sec-Fetch-User", "?1")
                 } else {
-                    // iframe: Chrome Sec-Fetch-User göndermez, Site gerçek ilişkiyi gösterir
-                    put("Sec-Fetch-Dest", "iframe")
-                    put("Sec-Fetch-Site", fetchSite(hdrRef ?: (t.web.url ?: url), url))
+                    put("Sec-Fetch-Site", siteRel)
+                    // Alt çerçeve istekleri Chrome'da Referer ile gider
+                    put("Referer", if (siteRel == "same-origin") topU else "https://$topHost/")
                 }
             } else {
                 val low = url.substringBefore('?').lowercase()
                 val dest = when {
-                    accept.startsWith("text/css") -> "style"
-                    accept.startsWith("image/") -> "image"
-                    xhrLike -> "empty"
+                    accept.startsWith("text/css") || low.endsWith(".css") -> "style"
+                    accept.startsWith("image") || Regex("\\.(png|jpe?g|gif|webp|avif|svg|ico)\$").containsMatchIn(low) -> "image"
                     low.endsWith(".js") || low.endsWith(".mjs") -> "script"
                     low.matches(Regex(".*\\.(woff2?|ttf|otf)\$")) -> "font"
-                    low.endsWith(".css") -> "style"
                     else -> "empty"
                 }
-                val site = fetchSite(initiator, url)
                 put("Sec-Fetch-Dest", dest)
-                put("Sec-Fetch-Mode", if (dest == "empty" || dest == "font" || hdrOrigin != null) "cors" else "no-cors")
-                put("Sec-Fetch-Site", site)
-                // Chrome, çapraz kaynaklı fetch/XHR isteklerinde Origin gönderir
-                if (dest == "empty" && hdrOrigin == null && site != "same-origin" && hdrRef != null) { sentOrigin = originOf(hdrRef); put("Origin", sentOrigin!!) }
+                put("Sec-Fetch-Mode", if (dest == "empty" || dest == "font") "cors" else "no-cors")
+                put("Sec-Fetch-Site", siteRel)
             }
             val cm = CookieManager.getInstance()
             cm.getCookie(url)?.let { if (it.isNotEmpty()) c.setRequestProperty("Cookie", it) }
 
             val code = c.responseCode
-            // Sayfa dışı isteklerde Chrome-başlıklı istek hata verirse WebView kendi yoluyla denesin
-            if (code >= 400 && !isDoc) { c.disconnect(); return null }
+            // Chrome-başlıklı istek hata verirse (ör. Cloudflare engeli) WebView kendi yoluyla denesin
+            if (code >= 400) { c.disconnect(); return null }
             c.headerFields?.get("Set-Cookie")?.forEach { cm.setCookie(url, it) }
             c.headerFields?.get("set-cookie")?.forEach { cm.setCookie(url, it) }
             cm.flush()
@@ -605,13 +588,6 @@ class MainActivity : Activity() {
             val out = HashMap<String, String>()
             c.headerFields?.forEach { (k, v) ->
                 if (k != null && k.lowercase() !in drop && v.isNotEmpty()) out[k] = v.joinToString(", ")
-            }
-            if (!isDoc) {
-                val reqOrigin = sentOrigin
-                if (reqOrigin != null && out.keys.none { it.equals("Access-Control-Allow-Origin", true) } && originOf(url) != reqOrigin) {
-                    out["Access-Control-Allow-Origin"] = reqOrigin
-                    out["Access-Control-Allow-Credentials"] = "true"
-                }
             }
             val stream = if (code >= 400) (c.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0))) else c.inputStream
             val reason = c.responseMessage?.takeIf { it.isNotBlank() } ?: "OK"
@@ -715,23 +691,8 @@ class MainActivity : Activity() {
             return externalScheme(u)
         }
 
-        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
-            try {
-                val u = request?.url?.toString() ?: return
-                if (rapidFamilyRe.containsMatchIn(U.host(u))) logNet("HTTP " + (errorResponse?.statusCode ?: 0) + " " + u, true)
-            } catch (e: Exception) {
-            }
-        }
-
-        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
-            try {
-                val u = request?.url?.toString() ?: return
-                if (rapidFamilyRe.containsMatchIn(U.host(u))) logNet("ERR " + (error?.errorCode ?: 0) + " " + (error?.description ?: "") + " " + u, true)
-            } catch (e: Exception) {
-            }
-        }
-
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            if (url != null && url.startsWith("http")) t.topUrl = url
             if (t === cur && url != null) urlBar.setText(url)
         }
 
@@ -741,6 +702,7 @@ class MainActivity : Activity() {
 
         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
             if (url == null) return
+            if (url.startsWith("http")) t.topUrl = url
             if (t === cur && !urlBar.hasFocus()) urlBar.setText(url)
             if (url.startsWith("http") && !isReload) {
                 val title = view?.title ?: ""
@@ -752,19 +714,6 @@ class MainActivity : Activity() {
     }
 
     private fun chrome(t: Tab) = object : WebChromeClient() {
-        override fun onConsoleMessage(m: android.webkit.ConsoleMessage?): Boolean {
-            try {
-                if (m != null && m.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
-                    val src = m.sourceId() ?: ""
-                    if (Regex("rapid|jwpcdn|hls", RegexOption.IGNORE_CASE).containsMatchIn(src)) {
-                        logNet("CONSOLE " + m.message().take(300) + " @" + src.substringAfterLast('/') + ":" + m.lineNumber(), true)
-                    }
-                }
-            } catch (e: Exception) {
-            }
-            return super.onConsoleMessage(m)
-        }
-
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
             if (t === cur) {
                 progress.progress = newProgress
@@ -906,7 +855,7 @@ class MainActivity : Activity() {
 
     // Büyük tek parça .ts dosyası mı (film) yoksa HLS parçası mı: boyuta bak
     private fun probeBigTs(t: Tab, u: String, ref: String) {
-        if (!touchOk(u, ref) || t.found.containsKey(u) || t.tsProbes >= 25) return
+        if (!touchOk(u) || t.found.containsKey(u) || t.tsProbes >= 25) return
         t.tsProbes++
         val ua = t.web.settings.userAgentString
         val ck = CookieManager.getInstance().getCookie(u) ?: ""
@@ -972,7 +921,7 @@ class MainActivity : Activity() {
     // Uzantısız / ipucu veren adresler: ilk baytlara bakıp altyazı mı diye anla
     private fun probeSubContent(t: Tab, u: String, ref: String) {
         if (!(u.startsWith("http://") || u.startsWith("https://"))) return
-        if (t.found.containsKey(u) || !touchOk(u, ref)) return
+        if (t.found.containsKey(u) || !touchOk(u)) return
         if (!t.seen.add("S" + u)) return
         if (t.seen.size > 1500) t.seen.clear()
         val ua = t.web.settings.userAgentString
@@ -1015,23 +964,14 @@ class MainActivity : Activity() {
 
     // HLS master / DASH içindeki altyazı kanallarını bul
     // Bu sitelerde oynatıcının kendi isteklerine karışmayalım (tek kullanımlık / oturumlu adresler)
-    // Rapidrame / HDFilmCehennemi / FilmMakinesi: video adresleri oturumlu + tek kullanımlık.
-    // Uygulamanın kendi yoklama istekleri (bytes=0-0, playlist okuma, altyazı çekme) oynatıcıyı bozuyordu (hata 232011).
-    private val noTouchRe = Regex("hdfilmcehennemi|rapidrame|rapidvid|filmmakinesi", RegexOption.IGNORE_CASE)
-
-    private fun touchOk(u: String, ref: String = ""): Boolean {
+    private fun touchOk(u: String): Boolean {
         val h = U.host(u).lowercase()
-        if (h.endsWith("dailymotion.com") || h.endsWith("dmcdn.net") || h.endsWith("googlevideo.com") || h.endsWith("youtube.com")) return false
-        if (noTouchRe.containsMatchIn(h)) return false
-        if (ref.isNotEmpty() && noTouchRe.containsMatchIn(U.host(ref))) return false
-        val page = try { cur?.web?.url } catch (e: Exception) { null }
-        if (page != null && noTouchRe.containsMatchIn(U.host(page))) return false
-        return true
+        return !(h.endsWith("dailymotion.com") || h.endsWith("dmcdn.net") || h.endsWith("googlevideo.com") || h.endsWith("youtube.com"))
     }
 
     // HLS master / DASH içini incele: altyazı kanalları + hangi video listesinin ayrı sesi var (otomatik birleştirme)
     private fun probeSubs(t: Tab, f: Found) {
-        if (!touchOk(f.url, f.referer)) return
+        if (!touchOk(f.url)) return
         val titleBase = U.baseName(f.name)
         h.postDelayed({
             val ua = t.web.settings.userAgentString
@@ -1105,7 +1045,7 @@ class MainActivity : Activity() {
             fetchSubData(t, f)
             return
         }
-        if (!touchOk(f.url, f.referer)) return
+        if (!touchOk(f.url)) return
         val ua = t.web.settings.userAgentString
         val ck = CookieManager.getInstance().getCookie(f.url) ?: ""
         probePool.execute {
@@ -1148,7 +1088,7 @@ class MainActivity : Activity() {
     // Uzantısız ama Range ile istenen (oynatıcı) istekleri: içerik türüne bakıp karar ver.
     private fun probeAmbiguous(t: Tab, u: String, ref: String) {
         if (!(u.startsWith("http://") || u.startsWith("https://"))) return
-        if (!touchOk(u, ref)) return
+        if (!touchOk(u)) return
         if (!t.seen.add(u)) return
         if (t.seen.size > 1500) t.seen.clear()
         val ua = t.web.settings.userAgentString
@@ -1180,14 +1120,8 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------ Tanılama + altyazı içeriği
-    private fun logNet(u: String, force: Boolean = false) {
-        if (!force) {
-            val path = u.lowercase().substringBefore('?')
-            val rapid = rapidFamilyRe.containsMatchIn(U.host(u))
-            // Rapid ailesinde segment (.ts/.m4s) dışındaki her şeyi (resim uzantılı olanlar dahil) göster
-            if (path.endsWith(".ts") || path.endsWith(".m4s")) return
-            if (!rapid && logSkipRe.containsMatchIn(path)) return
-        }
+    private fun logNet(u: String) {
+        if (logSkipRe.containsMatchIn(u.lowercase().substringBefore('?'))) return
         synchronized(netLog) {
             if (netLog.size >= 400) netLog.removeFirst()
             netLog.addLast(u)
@@ -1224,7 +1158,6 @@ class MainActivity : Activity() {
 
     // Altyazı bulunur bulunmaz içeriğini hemen indirip sakla (Referer'ı değiştirerek dener; kodlama korunur)
     private fun fetchSubData(t: Tab, f: Found) {
-        if (!touchOk(f.url, f.referer)) return
         val ua = t.web.settings.userAgentString
         val top = t.web.url ?: ""
         val ck = CookieManager.getInstance().getCookie(f.url) ?: ""
