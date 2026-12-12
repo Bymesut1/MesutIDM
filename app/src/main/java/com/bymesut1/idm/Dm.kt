@@ -613,7 +613,7 @@ object Dm {
         var first = true
         for (s in m.segs) {
             alive(d)
-            var t = String(segment(d, s, false), Charsets.UTF_8).replace("\r\n", "\n")
+            var t = String(segment(d, s, false, true), Charsets.UTF_8).replace("\r\n", "\n")
             if (!first && t.trimStart('\uFEFF').startsWith("WEBVTT")) {
                 val idx = t.indexOf("\n\n")
                 t = if (idx >= 0) t.substring(idx + 2) else ""
@@ -1313,7 +1313,7 @@ object Dm {
             FileOutputStream(f).use { out ->
                 val ini = m.initSeg
                 if (ini != null) {
-                    val ib = segment(d, ini, false)
+                    val ib = segment(d, ini, false, true)
                     out.write(ib)
                     initLen = ib.size.toLong()
                 }
@@ -1459,7 +1459,44 @@ object Dm {
         return b
     }
 
-    private fun segment(d: Item, s: Seg, ts: Boolean): ByteArray {
+    /**
+     * fMP4 medya parçasında yalnızca moof+mdat kutularını bırak (styp/sidx/emsg/prft gibi aradaki kutular
+     * Android MediaExtractor'ın 2. parçadan sonrasını okumamasına / sesin kesilmesine yol açabiliyordu).
+     * Bozuk/anlaşılmayan yapıda orijinal veri aynen döner.
+     */
+    private fun keepMoofMdat(b: ByteArray): ByteArray {
+        try {
+            val out = java.io.ByteArrayOutputStream(b.size)
+            var p = 0
+            var kept = 0
+            while (p + 8 <= b.size) {
+                var size = ((b[p].toLong() and 0xff) shl 24) or ((b[p + 1].toLong() and 0xff) shl 16) or
+                    ((b[p + 2].toLong() and 0xff) shl 8) or (b[p + 3].toLong() and 0xff)
+                if (size == 1L) {
+                    if (p + 16 > b.size) return b
+                    size = 0
+                    for (i in 8 until 16) size = (size shl 8) or (b[p + i].toLong() and 0xff)
+                } else if (size == 0L) {
+                    size = (b.size - p).toLong()
+                }
+                if (size < 8 || p + size > b.size) return b
+                val type = String(b, p + 4, 4, Charsets.ISO_8859_1)
+                if (type == "moof" || type == "mdat") {
+                    out.write(b, p, size.toInt())
+                    kept++
+                } else if (type != "styp" && type != "sidx" && type != "emsg" && type != "prft" && type != "free" && type != "skip") {
+                    return b   // tanınmayan kutu: dokunma
+                }
+                p += size.toInt()
+            }
+            if (p != b.size || kept == 0) return b
+            return out.toByteArray()
+        } catch (e: Exception) {
+            return b
+        }
+    }
+
+    private fun segment(d: Item, s: Seg, ts: Boolean, init: Boolean = false): ByteArray {
         var tries = 0
         while (true) {
             gate(d)
@@ -1472,7 +1509,7 @@ object Dm {
                     var b = k.c.inputStream.use { it.readBytes() }
                     val key = s.key
                     if (key != null) b = dec(b, key, s.iv ?: seqIv(s.seq))
-                    if (ts) b = stripFake(b)
+                    if (ts) b = stripFake(b) else if (!init) b = keepMoofMdat(b)
                     return b
                 } finally {
                     k.c.disconnect()
