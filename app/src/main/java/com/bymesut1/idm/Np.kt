@@ -106,14 +106,19 @@ object Np {
             }
 
             val entries = ArrayList<Found>()
+            entries.addAll(Yt.build(title, list, UA))
+            // En iyi kalite (listenin ilk video+ses çifti) işaretlensin: ayrı video+ses indirilip cihazda birleştirilir
+            entries.firstOrNull { it.kind == Found.PAIR }?.let {
+                it.label = "★ En iyi kalite • " + it.label + " • NewPipe"
+            }
+            // HLS (canlı yayın / yedek). Parçalar temizlenip video+ses birleştirilir.
             val hls = info.hlsUrl
             if (!hls.isNullOrEmpty()) {
                 entries.add(
                     Found(hls, U.safe(title).take(70) + ".mp4", "", Found.HLS, null,
-                        "HLS • tüm kaliteler • NewPipe", -1L, UA, 1)
+                        "HLS • tüm kaliteler • video+ses birleşik • NewPipe", -1L, UA, 0)
                 )
             }
-            entries.addAll(Yt.build(title, list, UA))
 
             // altyazılar
             val base = U.safe(title).take(70)
