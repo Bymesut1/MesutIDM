@@ -64,6 +64,7 @@ class MainActivity : Activity() {
         val found = LinkedHashMap<String, Found>()
         val seen = HashSet<String>()
         var ytLast = ""
+        var ytOk = ""
         var lastPage = ""
         val hidden = HashSet<String>()
         val role = HashMap<String, String>()        // HLS playlist rolü: master / video / audio / muxed
@@ -143,6 +144,15 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun subData(url: String, page: String, label: String, ext: String, text: String) {
             runOnUiThread { addSub(tab, url, page, label, ext, text) }
+        }
+
+        // Sayfa içi YouTube çözücüsünün (Yt.PAGE_JS) player cevabı
+        @JavascriptInterface
+        fun ytPlayer(id: String, tag: String, ua: String, json: String) {
+            Thread {
+                val r = Yt.fromPageJson(json, ua, tag)
+                if (r != null && r.entries.isNotEmpty()) runOnUiThread { addYtResult(tab, id, r) }
+            }.start()
         }
 
         @JavascriptInterface
@@ -1264,6 +1274,16 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------ YouTube
+    private fun addYtResult(t: Tab, id: String, res: YtResult) {
+        if (t.ytLast.isNotEmpty() && t.ytLast != id) return   // başka videoya geçildiyse eski sonucu ekleme
+        for (f in res.entries) t.found[f.url + (f.audioUrl ?: "")] = f
+        refreshBtn()
+        if (t.ytOk != id) {
+            t.ytOk = id
+            toast("YouTube: ${res.entries.size} seçenek bulundu")
+        }
+    }
+
     private fun checkYoutube(t: Tab, url: String?) {
         if (url == null) return
         val host = U.host(url)
@@ -1271,37 +1291,41 @@ class MainActivity : Activity() {
         val id = Yt.videoId(url) ?: return
         if (id == t.ytLast) return
         t.ytLast = id
-        Thread {
-            var r = try {
-                Yt.resolve(id)
-            } catch (e: Exception) {
-                null
-            }
-            if (r == null || r.entries.isEmpty()) {
-                // Bir kez daha dene (geçici ağ/sunucu hatası olabilir)
-                try {
-                    Thread.sleep(2500)
-                } catch (e: InterruptedException) {
-                }
-                r = try {
-                    Yt.resolve(id)
+        t.ytOk = ""
+        Yt.log = { logNet("YT $it", true) }
+        // Önce NewPipe çıkarıcısı (Yt.resolve içinde), olmazsa VR/iOS/Invidious; hepsi başarısızsa sayfa içi yedek (aşağıda)
+        val vdJs = "(function(){try{return String(ytcfg.get('VISITOR_DATA')||'')}catch(e){return ''}})()"
+        t.web.evaluateJavascript(vdJs) { raw ->
+            var vd = (raw ?: "").trim().trim('"')
+            if (vd == "null" || vd == "undefined") vd = ""
+            Thread {
+                val r = try {
+                    Yt.resolve(id, vd)
                 } catch (e: Exception) {
                     null
                 }
-            }
-            val res = r
-            runOnUiThread {
-                if (res == null || res.entries.isEmpty()) {
-                    // Aynı videoya tekrar bakınca yeniden denensin
-                    if (t.ytLast == id) t.ytLast = ""
-                    toast("YouTube: kaynak alınamadı. Sayfayı yenileyip tekrar dene (⋮ → Sayfada medya tara)")
-                } else {
-                    for (f in res.entries) t.found[f.url + (f.audioUrl ?: "")] = f
-                    refreshBtn()
-                    toast("YouTube: ${res.entries.size} seçenek bulundu")
+                runOnUiThread {
+                    if (r != null && r.entries.isNotEmpty()) {
+                        addYtResult(t, id, r)
+                    } else if (t.ytOk != id) {
+                        // Aynı videoya tekrar bakınca yeniden denensin
+                        if (t.ytLast == id) t.ytLast = ""
+                        val why = Yt.lastError.ifEmpty { "ağ/engel" }
+                        logNet("YT HATA: $why", true)
+                        // Son yedek: WebView'in kendi oturumuyla sayfa içi istek
+                        try {
+                            t.web.evaluateJavascript("(" + Yt.PAGE_JS + ")('" + id + "')", null)
+                        } catch (e: Exception) {
+                        }
+                        Toast.makeText(
+                            this,
+                            "YouTube: kaynak alınamadı ($why). Sayfayı yenileyip ⋮ → Sayfada medya tara; ayrıntı: ⋮ → Ağ günlüğü",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
-            }
-        }.start()
+            }.start()
+        }
     }
 
     // Dailymotion / OK.ru / VK / Mail.ru: siteye özel çözücü
@@ -1361,6 +1385,13 @@ class MainActivity : Activity() {
         val all = visibleFound(t)
         val list = all.filter { it.pri > 0 } + all.filter { it.pri == 0 }.reversed()
         if (list.isEmpty()) {
+            val pu = try { t.web.url } catch (e: Exception) { null }
+            if (pu != null && Yt.videoId(pu) != null && (U.host(pu).endsWith("youtube.com") || U.host(pu) == "youtu.be")) {
+                t.ytLast = ""
+                checkYoutube(t, pu)
+                Toast.makeText(this, "YouTube yeniden taranıyor… birkaç saniye sonra tekrar dokun", Toast.LENGTH_LONG).show()
+                return
+            }
             Toast.makeText(this, "Henüz medya/dosya bulunamadı. Videoyu oynat veya sayfayı gez.", Toast.LENGTH_LONG).show()
             return
         }
